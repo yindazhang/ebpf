@@ -3,18 +3,22 @@
 # Set up an experiment node: kernel, packages, libbpf, SSH keys, and the repo.
 # If the kernel is too old, the script upgrades it and reboots; run the script
 # again after the reboot to finish the setup.
+#
+# Run it as a file, or paste all of it into a terminal. The parentheses run
+# everything in a subshell, so variables and "exit" don't affect the terminal.
 
-readonly MIN_KERNEL="7.0"
-readonly LIBBPF_VERSION="1.8.0"
-readonly WORK_DIR="/mydata"
-readonly REPO_NAME="ebpf"
-readonly SSH_DIR="$HOME/.ssh"
-readonly SSH_EMAIL="1293516092@qq.com"
+(
+MIN_KERNEL="7.0"
+LIBBPF_VERSION="1.8.0"
+WORK_DIR="/mydata"
+REPO_NAME="ebpf"
+SSH_DIR="$HOME/.ssh"
+SSH_EMAIL="1293516092@qq.com"
 # node0's public key; lets node0 log in to every node that runs this script.
 # Update it when a new experiment gives node0 a new key.
-readonly NODE0_PUBKEY="ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIBjFmmgi38lNO8Dc9tNsI9G+ZO2UZHvPRzPInk6r2PkS 1293516092@qq.com"
+NODE0_PUBKEY="ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIBjFmmgi38lNO8Dc9tNsI9G+ZO2UZHvPRzPInk6r2PkS 1293516092@qq.com"
 
-readonly PACKAGES=(
+PACKAGES=(
     # eBPF toolchain
     clang llvm libbpf-dev
     # Newer compiler (installed alongside the default clang) and bpftool
@@ -101,3 +105,4 @@ fi
 # Test the setup: build and run the eBPF example
 echo "Testing eBPF with ebpf-hello..."
 make -C "$WORK_DIR/$REPO_NAME/ebpf-hello" clean run
+)

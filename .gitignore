@@ -69,3 +69,6 @@ Testing/
 # Generated eBPF files
 *.skel.h
 ebpf-hello/hello
+xdp-jumbo/xdp_jumbo
+ack-scheduler/receiver/receiver
+ack-scheduler/sender/sender
