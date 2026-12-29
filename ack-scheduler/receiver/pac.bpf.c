@@ -28,10 +28,18 @@
 
 char LICENSE[] SEC("license") = "GPL";
 
+// What happens to an ACK (Algorithm 1 in the paper):
+//
+//   pac_enqueue  Count the data that has arrived, correct the estimates if needed, and add
+//                the ACK to the queue of its flow.
+//   pac_dequeue  Take the oldest ACK of the flow whose turn it is. If the bytes that it
+//                triggers fit under the threshold, send it. If not, wait.
+
 // Statistics
 __u64 pac_delayed_acks; // ACKs held for more than 1 us
 __u64 pac_max_delay_ns;
 
+// Finds the state of a connection. Created when the connection opens.
 struct pac_id {
     __u32 start; // sequence number of the first byte
     __u32 slot;  // slot in pac_flows, plus 1. 0 before the first data.
@@ -65,6 +73,7 @@ struct {
     __type(value, struct pac_flow);
 } pac_flows SEC(".maps");
 
+// A queued ACK
 struct pac_ack {
     struct sk_buff __kptr *skb;
     __u64 time;     // when it was queued
@@ -93,11 +102,13 @@ static __u64 bytes;            // bytes that arrived in it
 static __s64 smooth_rate;      // BW_S in the paper
 static __s64 smooth_in_flight; // in_flight_S in the paper
 
+// The state of the flow in this slot
 static __always_inline struct pac_flow *flow_at(__u32 slot)
 {
     return bpf_map_lookup_elem(&pac_flows, &slot);
 }
 
+// A queued ACK of a flow. Each flow has a ring buffer of MAX_ACKS places.
 static __always_inline struct pac_ack *ack_at(__u32 slot, __u32 number)
 {
     __u32 key = slot * MAX_ACKS + number % MAX_ACKS;
@@ -105,13 +116,15 @@ static __always_inline struct pac_ack *ack_at(__u32 slot, __u32 number)
     return bpf_map_lookup_elem(&pac_acks, &key);
 }
 
-// Bytes per millisecond
+// Throughput in bytes per millisecond: n bytes in ns nanoseconds
 static __always_inline __u64 rate_of(__u64 n, __u64 ns)
 {
     return n * 1000000 / ns;
 }
 
-// Has the flow left slow start? Yes if its throughput drops in two intervals in a row.
+// Has the flow left slow start? The receiver cannot see this, so PAC guesses from the
+// throughput of the flow, once per RTT: yes if it drops in two intervals in a row. This
+// matters because the window grows more slowly afterwards (see pac_trigger).
 static __always_inline void update_phase(struct pac_flow *f, __u64 now)
 {
     __u64 ns = now - f->since, rate;
@@ -128,12 +141,16 @@ static __always_inline void update_phase(struct pac_flow *f, __u64 now)
     f->bytes = 0;
 }
 
+// How often to check the estimate of in-flight bytes: once per average RTT of all flows
 static __always_inline __u64 interval(void)
 {
     return rtt_sum / (__builtin_popcountll(active) ?: 1);
 }
 
-// If less arrives than usual, then less was in flight than we thought (equation 6)
+// Correct the estimate of in-flight bytes (equation 6). ACKs do not always trigger as much as
+// we assume, for example at the end of a message. Then the estimate is too high, and PAC
+// holds ACKs for no reason. The sign for this: less data arrives than usual. So if the
+// throughput falls to 80% of its smoothed value or less, lower the estimate by as much.
 static __always_inline void correct_in_flight(__u64 now)
 {
     __u64 ns = now - since;
@@ -154,7 +171,9 @@ static __always_inline void correct_in_flight(__u64 now)
     bytes = 0;
 }
 
-// How many bytes does an ACK let the sender send? (equation 3)
+// How many bytes does an ACK let the sender send? (equation 3) The acknowledged bytes make
+// room for as many new ones. On top, the window grows: by one packet for each ACK in slow
+// start, and by one packet for each window of data afterwards.
 static __always_inline __u32 pac_trigger(struct pac_flow *f, __u32 received)
 {
     __u32 acked = received - f->acked;
@@ -166,6 +185,7 @@ static __always_inline __u32 pac_trigger(struct pac_flow *f, __u32 received)
     return acked + MSS * MSS / (f->window > MSS ? f->window : MSS);
 }
 
+// The first data of a flow has arrived: set up its state
 static __always_inline void start_flow(struct pac_flow *f, __u32 slot, __u64 now)
 {
     if (!active) { // nothing else is on its way: forget old estimates
@@ -188,6 +208,7 @@ static __always_inline void start_flow(struct pac_flow *f, __u32 slot, __u64 now
     pac_in_flight += initial_window; // sent without an ACK of ours
 }
 
+// All ACKs of a finished flow are sent: free its slot
 static __always_inline void end_flow(struct pac_flow *f, __u64 bit)
 {
     active &= ~bit;
@@ -195,6 +216,7 @@ static __always_inline void end_flow(struct pac_flow *f, __u64 bit)
     rtt_sum -= f->rtt;
 }
 
+// TCP sends a packet. ACKs of a flow with data are always queued: pac_dequeue decides.
 SEC("struct_ops")
 int BPF_PROG(pac_enqueue, struct sk_buff *skb, struct Qdisc *sch, struct bpf_sk_buff_ptr *to_free)
 {
@@ -288,7 +310,7 @@ int BPF_PROG(pac_enqueue, struct sk_buff *skb, struct Qdisc *sch, struct bpf_sk_
     return NET_XMIT_SUCCESS;
 }
 
-// Send the oldest queued ACK of a flow
+// Take the oldest queued ACK of a flow, to send it. Its delay counts as part of the RTT.
 static __always_inline struct sk_buff *send_ack(struct Qdisc *sch, struct pac_flow *f, struct pac_ack *a,
                                                 __u64 now)
 {
@@ -308,6 +330,8 @@ static __always_inline struct sk_buff *send_ack(struct Qdisc *sch, struct pac_fl
     return bpf_kptr_xchg(&a->skb, NULL);
 }
 
+// The kernel asks for the next packet: after an enqueue, after each packet that it has
+// sent, and when our timer expires
 SEC("struct_ops")
 struct sk_buff *BPF_PROG(pac_dequeue, struct Qdisc *sch)
 {
@@ -324,6 +348,7 @@ struct sk_buff *BPF_PROG(pac_dequeue, struct Qdisc *sch)
         return NULL;
     now = bpf_ktime_get_ns();
 
+    // Finished flows: their ACKs trigger nothing, so they need no check
     if (closing) {
         slot = __builtin_ctzll(closing) % MAX_FLOWS;
         f = flow_at(slot);
@@ -338,7 +363,8 @@ struct sk_buff *BPF_PROG(pac_dequeue, struct Qdisc *sch)
 
     correct_in_flight(now);
 
-    // The next flow in the highest priority that has ACKs
+    // Whose turn is it? High priority first. Within a priority: the next flow with queued
+    // ACKs, starting from next_slot (round robin).
     low = !queued[0];
     flows = queued[low];
     first = next_slot[low] % MAX_FLOWS;
@@ -365,13 +391,15 @@ struct sk_buff *BPF_PROG(pac_dequeue, struct Qdisc *sch)
     return skb;
 }
 
+// Nothing to prepare: everything is empty at first, and pac_reset empties it again
 SEC("struct_ops")
 int BPF_PROG(pac_init, struct Qdisc *sch, struct nlattr *opt, struct netlink_ext_ack *extack)
 {
     return 0;
 }
 
-// Drop everything that is queued
+// Drop everything that is queued, and forget all flows. The kernel calls this when it
+// removes the queue.
 SEC("struct_ops")
 void BPF_PROG(pac_reset, struct Qdisc *sch)
 {
@@ -400,11 +428,13 @@ void BPF_PROG(pac_reset, struct Qdisc *sch)
     sch->q.qlen = 0;
 }
 
+// Nothing to do: the kernel has called pac_reset before
 SEC("struct_ops")
 void BPF_PROG(pac_destroy, struct Qdisc *sch)
 {
 }
 
+// Register the functions as a qdisc. receiver.c attaches it by its id.
 SEC(".struct_ops")
 struct Qdisc_ops ack_pac = {
     .id = "ack_pac",

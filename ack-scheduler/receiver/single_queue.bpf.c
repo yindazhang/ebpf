@@ -1,14 +1,11 @@
 // Receiver (node0): schedule incoming messages by delaying outgoing ACKs.
 // Version 1: a single queue for all CPUs, which compares all messages exactly.
 //
-// This is a queueing discipline (qdisc) on the receiver's network card. Like PAC
-// (ICNP'14), it releases a held ACK only if the traffic that the ACK triggers
-// still fits under a threshold of in-flight bytes. Messages are served by priority:
-// the one with the fewest bytes left, which can finish soonest, ignores the threshold.
-// The others get what is left, again fewest bytes left first.
-//
-// All ACKs are also rate limited, even without congestion: the traffic that they
-// trigger must fit in the bandwidth of the link.
+// This is a queueing discipline (qdisc) on the receiver's network card. An ACK waits until
+// the link has room for the traffic that it triggers (limiter in common.bpf.h), even without
+// congestion. Messages are served by priority: the one with the fewest bytes left, which can
+// finish soonest, ignores the threshold of in-flight bytes. So it waits only if too much
+// was triggered at once. The others get what is left, again fewest bytes left first.
 //
 // The kernel holds the qdisc lock around enqueue and dequeue, so the global
 // variables need no extra locking.
@@ -18,6 +15,17 @@
 #define STALE_NS 1000000000ULL // give up on a message after 1 s without data
 
 char LICENSE[] SEC("license") = "GPL";
+
+// What happens to an ACK:
+//
+//   ack_enqueue  classify    which message is it for, and how far is that message?
+//                trigger_of  how many bytes would the ACK let the sender send?
+//                May it go?  yes: grant (count these bytes) and push (send it now)
+//                            no:  hold it in msgs
+//   ack_dequeue  pop         send the packets that may go now
+//                rank_best   otherwise take the best held ACK. May it go now?
+//                            yes: release it
+//                            no:  set a timer to look again
 
 // Statistics
 __u64 delayed_acks;
@@ -58,21 +66,23 @@ __u64 deadline; // when the ACK that has waited longest must go
 
 __u64 link_free; // when the link has carried all the traffic triggered so far
 
-// Reserve time on the link for traffic that we let a sender send
+// Book time on the link for traffic that we let a sender send. At 100 Gb/s, 40 KB take 3.2 us.
+// If link_free is in the past, the link was idle, and we start from now: idle time is lost,
+// it does not allow a larger burst later.
 static __always_inline void reserve(__u32 bytes, __u64 now)
 {
-    if (!rate_gbps)
-        return;
     if (link_free < now)
         link_free = now;
-    link_free += bytes * 8ULL / rate_gbps; // bits / (Gbit/s) = ns
+    link_free += time_on_link(bytes);
 }
 
-static __always_inline bool link_busy(__u64 now)
+// How long must an ACK wait? The best message ignores the bytes in flight.
+static __always_inline __u64 wait_of(__u32 trigger, bool best, __u64 now)
 {
-    return rate_gbps && link_free > now + BURST_NS;
+    return limiter(link_free, best ? 0 : in_flight, trigger, now);
 }
 
+// Finds the message of a connection. Created when the connection opens.
 struct flow {
     __u32 start;  // sequence number of the first message byte
     __u32 number; // message number
@@ -86,7 +96,12 @@ struct {
     __type(value, struct flow);
 } flows SEC(".maps");
 
-// Find the message that an ACK belongs to, and record the progress of the message
+// Find the message that an ACK belongs to, and record the progress of the message.
+//
+// An ACK for n bytes tells us that n bytes have arrived. So we learn about arriving data
+// here, without looking at incoming packets. Returns the slot of the message in msgs, and
+// sets `received` (bytes that the ACK acknowledges). Returns NONE for all other packets,
+// which are not delayed.
 static __always_inline __u32 classify(struct sk_buff *skb, __u64 now, __u32 *received)
 {
     struct ack ack;
@@ -153,7 +168,8 @@ static __always_inline __u32 classify(struct sk_buff *skb, __u64 now, __u32 *rec
     return slot;
 }
 
-// Record that an ACK is released
+// Record that an ACK is released: the bytes that it triggers are now on their way, and
+// need time on the link
 static __always_inline void grant(struct msg *m, __u32 trigger, __u64 now)
 {
     if (!trigger)
@@ -163,6 +179,7 @@ static __always_inline void grant(struct msg *m, __u32 trigger, __u64 now)
     reserve(trigger, now);
 }
 
+// TCP sends a packet: send it now, or hold it
 SEC("struct_ops")
 int BPF_PROG(ack_enqueue, struct sk_buff *skb, struct Qdisc *sch, struct bpf_sk_buff_ptr *to_free)
 {
@@ -176,11 +193,11 @@ int BPF_PROG(ack_enqueue, struct sk_buff *skb, struct Qdisc *sch, struct bpf_sk_
 
     __u64 bit = 1ULL << (slot % MAX_MSGS);
     __u32 trigger = trigger_of(m->granted, received);
+    bool best = slot == rank_best(&unfinished, head);
 
     // Fast path: most ACKs may go at once, if that does not overtake held ACKs
     if (!(waiting & bit) &&
-        (!trigger || (!link_busy(now) &&
-                      (slot == rank_best(&unfinished, head) || (!waiting && in_flight + trigger <= threshold))))) {
+        (!trigger || ((best || !waiting) && !wait_of(trigger, best, now)))) {
         grant(m, trigger, now);
         return push(skb, sch, to_free);
     }
@@ -190,10 +207,12 @@ int BPF_PROG(ack_enqueue, struct sk_buff *skb, struct Qdisc *sch, struct bpf_sk_
         rank_remove(&held, slot, m->held_level);
     m->held_received = received;
     m->held_level = m->level;
-    if (trigger)
+    if (trigger) {
         rank_add(&held, slot, m->held_level);
-    else
+        urgent &= ~bit; // the ACK that it replaces may have been urgent
+    } else {
         urgent |= bit;
+    }
     skb = bpf_kptr_xchg(&m->held, skb);
     if (skb) {
         bpf_qdisc_skb_drop(skb, to_free);
@@ -207,7 +226,7 @@ int BPF_PROG(ack_enqueue, struct sk_buff *skb, struct Qdisc *sch, struct bpf_sk_
     return NET_XMIT_SUCCESS;
 }
 
-// Send a held ACK
+// Take out a held ACK, to send it. Counts the bytes that it triggers.
 static __always_inline struct sk_buff *release(struct Qdisc *sch, __u32 slot, __u32 trigger, __u64 now)
 {
     struct msg *m = bpf_map_lookup_elem(&msgs, &slot);
@@ -227,6 +246,8 @@ static __always_inline struct sk_buff *release(struct Qdisc *sch, __u32 slot, __
     return bpf_kptr_xchg(&m->held, NULL);
 }
 
+// The kernel asks for the next packet: after an enqueue, after each packet that it has
+// sent, and when our timer expires
 SEC("struct_ops")
 struct sk_buff *BPF_PROG(ack_dequeue, struct Qdisc *sch)
 {
@@ -279,12 +300,6 @@ struct sk_buff *BPF_PROG(ack_dequeue, struct Qdisc *sch)
         }
     }
 
-    // Try again when the link has room for more traffic
-    if (link_busy(now)) {
-        bpf_qdisc_watchdog_schedule(sch, link_free - BURST_NS, 0);
-        return NULL;
-    }
-
     // Of the held ACKs, take the one of the message closest to completion. Only the
     // very closest message, with or without a held ACK, may go above the threshold.
     slot = rank_best(&held, head);
@@ -292,11 +307,14 @@ struct sk_buff *BPF_PROG(ack_dequeue, struct Qdisc *sch)
     if (!m)
         return NULL;
     trigger = trigger_of(m->granted, m->held_received);
-    if (slot == rank_best(&unfinished, head) || in_flight + trigger <= threshold)
+
+    __u64 wait = wait_of(trigger, slot == rank_best(&unfinished, head), now);
+
+    if (!wait)
         return release(sch, slot, trigger, now);
 
     // Hold them. The next ACK we send runs this again, and so does the timer.
-    bpf_qdisc_watchdog_schedule(sch, deadline, 0);
+    bpf_qdisc_watchdog_schedule(sch, now + wait < deadline ? now + wait : deadline, 0);
     return NULL;
 }
 
@@ -313,13 +331,15 @@ struct sk_buff *BPF_PROG(empty_dequeue, struct Qdisc *sch)
     return pop(sch);
 }
 
+// Nothing to prepare: everything is empty at first, and ack_reset empties it again
 SEC("struct_ops")
 int BPF_PROG(ack_init, struct Qdisc *sch, struct nlattr *opt, struct netlink_ext_ack *extack)
 {
     return 0;
 }
 
-// Drop everything that is queued
+// Drop everything that is queued, and forget all messages. The kernel calls this when it
+// removes the queue.
 SEC("struct_ops")
 void BPF_PROG(ack_reset, struct Qdisc *sch)
 {
@@ -352,11 +372,13 @@ void BPF_PROG(ack_reset, struct Qdisc *sch)
     sch->q.qlen = 0;
 }
 
+// Nothing to do: the kernel has called ack_reset before
 SEC("struct_ops")
 void BPF_PROG(ack_destroy, struct Qdisc *sch)
 {
 }
 
+// Register the functions as qdiscs. receiver.c attaches them by their id.
 SEC(".struct_ops")
 struct Qdisc_ops ack_prio = {
     .id = "ack_prio",

@@ -16,7 +16,7 @@ struct {
 
 __u32 queue_out __weak, queue_len __weak;
 
-// Add a packet to the queue of those that may go at once
+// Add a packet to the end of those that may go at once. Drops it if there is no space.
 static __always_inline int push(struct sk_buff *skb, struct Qdisc *sch, struct bpf_sk_buff_ptr *to_free)
 {
     __u32 index = (queue_out + queue_len) % QUEUE_SIZE;
@@ -34,6 +34,7 @@ static __always_inline int push(struct sk_buff *skb, struct Qdisc *sch, struct b
     return NET_XMIT_SUCCESS;
 }
 
+// Take the oldest of these packets, or NULL if there is none
 static __always_inline struct sk_buff *pop(struct Qdisc *sch)
 {
     __u32 index = queue_out % QUEUE_SIZE;

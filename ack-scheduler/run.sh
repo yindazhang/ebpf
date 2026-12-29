@@ -2,7 +2,7 @@
 # Run the whole experiment from node0: build, copy the sender to the other nodes,
 # start it there, run the receiver here, and stop the senders again.
 #
-# Usage: ./run.sh [MESSAGES_PER_NODE] [receiver options, such as -r 50 -t 300,600]
+# Usage: ./run.sh [MESSAGES_PER_NODE] [receiver options, such as -r 50 -b 500,1000]
 set -euo pipefail
 cd "$(dirname "$0")"
 
