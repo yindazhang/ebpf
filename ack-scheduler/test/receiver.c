@@ -1,28 +1,27 @@
-// Receiver (node0): attach the ACK scheduler, receive the messages, report times.
+// Test receiver (node0): attach each ACK scheduler, receive the messages, report times.
 // Compares TCP without eBPF, TCP with empty eBPF queues, PAC, and priority scheduling,
 // the last one both with one queue for all CPUs and with one queue for each CPU.
 #include <arpa/inet.h>
 #include <net/if.h>
 #include <netinet/tcp.h>
-#include <poll.h>
 #include <signal.h>
 #include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/epoll.h>
+#include <sys/resource.h>
 #include <sys/socket.h>
 #include <time.h>
 #include <unistd.h>
-#include <linux/pkt_sched.h>
-#include <bpf/libbpf.h>
-#include "../common.h"
-#include "ack_sched.skel.h"
+#include "../ebpf/ack_sched.h"
 
-#define MAX_CONNS 64 // MAX_MSGS in single_queue.bpf.c
+// Of this test. sender.c must use the same. The schedulers learn them from sched_load.
+#define PORT 9000
+#define MSG_SIZE 500000 // bytes per message
+
 #define MAX_VALUES 6 // of alpha, and of beta
 #define MAX_MODES (3 + 3 * MAX_VALUES * MAX_VALUES)
-#define MAX_QUEUES 128     // as in multi_queue.bpf.c
-#define FIRST_HANDLE 0x100 // as in multi_queue.bpf.c
 #define MAX_ROUNDS 10000
 #define TIMEOUT_US 200000 // TCP waits at least this long to resend when no ACKs arrive
 
@@ -30,8 +29,7 @@
 struct mode {
     const char *name;
     const char *qdisc; // NULL for the interface's default queues
-    bool multi;        // one queue for each CPU
-    double alpha;      // the limiter allows bursts of t = alpha x minimum RTT, 0 if the mode has no limiter
+    double alpha;      // ACKs may book the link t = alpha x minimum RTT ahead, 0 if the mode has no limiter
     double beta;       // KB. Its threshold for the bytes in flight is link speed x t + beta.
     double burst_us;   // t
     double threshold;  // KB
@@ -108,30 +106,35 @@ static double rtt_of(int fd)
     return info.tcpi_rtt;
 }
 
-// Speed of the interface in Gb/s, 0 if unknown
-static int link_speed(const char *interface)
+// Read a number that Linux reports about the interface, such as "speed" or "mtu". 0 if unknown.
+static int interface_value(const char *interface, const char *name)
 {
     char path[128];
-    int mbps = 0;
+    int value = 0;
     FILE *f;
 
-    snprintf(path, sizeof(path), "/sys/class/net/%s/speed", interface);
+    snprintf(path, sizeof(path), "/sys/class/net/%s/%s", interface, name);
     f = fopen(path, "r");
     if (f) {
-        if (fscanf(f, "%d", &mbps) != 1)
-            mbps = 0;
+        if (fscanf(f, "%d", &value) != 1)
+            value = 0;
         fclose(f);
     }
-    return mbps > 0 ? mbps / 1000 : 0;
+    return value > 0 ? value : 0;
 }
 
+// One connection, and how many bytes of its message have arrived
+struct conn {
+    int fd;
+    size_t got;
+};
+
 // Receive one message on each connection. Store the completion times in order, and how
-// many packets GRO merged into one.
-static int run_round(const char *interface, int listener, int count, double *times, double *merged)
+// many packets GRO merged into one. `conns` has room for `count` connections.
+static int run_round(const char *interface, int listener, struct conn *conns, int count, double *times,
+                     double *merged)
 {
-    struct pollfd conns[MAX_CONNS];
-    size_t got[MAX_CONNS] = {};
-    int accepted = 0, done = 0;
+    int accepted = 0, done = 0, epoll = epoll_create1(0);
 
     while (accepted < count) {
         int fd = accept(listener, NULL, NULL);
@@ -139,11 +142,14 @@ static int run_round(const char *interface, int listener, int count, double *tim
         if (fd < 0)
             goto out;
 
+        struct epoll_event event = {.events = EPOLLIN, .data.u32 = accepted};
         double rtt = rtt_of(fd);
 
         if (rtt > 0 && rtt < min_rtt)
             min_rtt = rtt;
-        conns[accepted++] = (struct pollfd){.fd = fd, .events = POLLIN};
+        conns[accepted++] = (struct conn){.fd = fd};
+        if (epoll_ctl(epoll, EPOLL_CTL_ADD, fd, &event))
+            goto out;
     }
 
     struct packets before = count_packets(interface), after;
@@ -154,25 +160,26 @@ static int run_round(const char *interface, int listener, int count, double *tim
             goto out;
 
     while (done < count) {
-        if (poll(conns, count, 5000) <= 0) {
+        struct epoll_event events[64]; // connections with data, at most 64 at a time
+        int ready = epoll_wait(epoll, events, 64, 5000);
+
+        if (ready <= 0) {
             fprintf(stderr, "Interrupted, or no data for 5 seconds\n");
             goto out;
         }
-        for (int i = 0; i < count; i++) {
-            if (!conns[i].revents)
-                continue;
-
+        for (int i = 0; i < ready; i++) {
+            struct conn *c = &conns[events[i].data.u32];
             // MSG_TRUNC discards the data without copying it, so that the CPU keeps up
-            ssize_t n = recv(conns[i].fd, NULL, MSG_SIZE, MSG_TRUNC);
+            ssize_t n = recv(c->fd, NULL, MSG_SIZE, MSG_TRUNC);
 
             if (n <= 0) {
                 fprintf(stderr, "A sender disconnected early\n");
                 goto out;
             }
-            got[i] += n;
-            if (got[i] >= MSG_SIZE) {
+            c->got += n;
+            if (c->got >= MSG_SIZE) {
                 times[done++] = now_us() - start;
-                conns[i].events = 0;
+                epoll_ctl(epoll, EPOLL_CTL_DEL, c->fd, NULL);
             }
         }
     }
@@ -182,49 +189,8 @@ static int run_round(const char *interface, int listener, int count, double *tim
 out:
     for (int i = 0; i < accepted; i++)
         close(conns[i].fd);
+    close(epoll);
     return done == count ? 0 : -1;
-}
-
-static int add_qdisc(int ifindex, __u32 parent, __u32 handle, const char *qdisc)
-{
-    LIBBPF_OPTS(bpf_tc_hook, hook, .ifindex = ifindex, .attach_point = BPF_TC_QDISC,
-                .parent = parent, .handle = handle, .qdisc = qdisc);
-
-    return bpf_tc_hook_create(&hook);
-}
-
-// The interface gets its default queues back
-static void detach(int ifindex, const struct mode *mode)
-{
-    LIBBPF_OPTS(bpf_tc_hook, hook, .ifindex = ifindex, .attach_point = BPF_TC_QDISC, .parent = TC_H_ROOT,
-                .handle = mode->multi ? 1 << 16 : 0x8000000, .qdisc = mode->multi ? "mq" : mode->qdisc);
-
-    bpf_tc_hook_destroy(&hook);
-}
-
-// Replace the queues of the interface
-static int attach(const char *interface, const struct mode *mode)
-{
-    int ifindex = if_nametoindex(interface), err;
-
-    if (!mode->multi)
-        return add_qdisc(ifindex, TC_H_ROOT, 0x8000000, mode->qdisc);
-
-    // mq gives each hardware queue its own child: number i + 1 belongs to queue tx-i
-    err = add_qdisc(ifindex, TC_H_ROOT, 1 << 16, "mq");
-    if (err)
-        return err;
-    for (int i = 0; i < MAX_QUEUES && !err; i++) {
-        char path[128];
-
-        snprintf(path, sizeof(path), "/sys/class/net/%s/queues/tx-%d", interface, i);
-        if (access(path, F_OK))
-            break;
-        err = add_qdisc(ifindex, 1 << 16 | (i + 1), (FIRST_HANDLE + i) << 16, mode->qdisc);
-    }
-    if (err)
-        detach(ifindex, mode);
-    return err;
 }
 
 // Read a list such as 0.5,1,2. Returns how many values it has, 0 if it is not valid.
@@ -243,7 +209,7 @@ static int parse_list(const char *list, double *values)
 
 int main(int argc, char **argv)
 {
-    int count = 60, rounds = 100, mtu = 9000, window_kb = 200, rate = -1, opt, one = 1, err = 1;
+    int count = 60, rounds = 100, mtu = -1, window_kb = 200, rate = -1, opt, one = 1, err = 1;
     double alphas[MAX_VALUES] = {1}, betas[MAX_VALUES] = {1200};
     int n_alphas = 1, n_betas = 1, n_modes = 0;
     double set_rtt = 0; // minimum RTT set by hand, 0 to measure it
@@ -271,12 +237,12 @@ int main(int argc, char **argv)
     const struct mode schedulers[] = {
         {"PAC", "ack_pac"},
         {"Priority, one queue", "ack_prio"},
-        {"Priority, multi-queue", "ack_mq_prio", true},
+        {"Priority, multi-queue", "ack_mq_prio"},
     };
 
     modes[n_modes++] = (struct mode){"TCP, no eBPF"};
     modes[n_modes++] = (struct mode){"TCP, empty eBPF, one queue", "ack_empty"};
-    modes[n_modes++] = (struct mode){"TCP, empty eBPF, multi-queue", "ack_mq_empty", true};
+    modes[n_modes++] = (struct mode){"TCP, empty eBPF, multi-queue", "ack_mq_empty"};
     for (int s = 0; s < 3; s++) {
         for (int i = 0; i < n_alphas * n_betas; i++) {
             modes[n_modes] = schedulers[s];
@@ -286,27 +252,29 @@ int main(int argc, char **argv)
     }
 
     int ifindex = optind == argc - 1 ? if_nametoindex(argv[optind]) : 0;
-    int speed = ifindex ? link_speed(argv[optind]) : 0;
+    int speed = ifindex ? interface_value(argv[optind], "speed") / 1000 : 0; // Gb/s
 
     if (rate < 0)
         rate = speed;
+    if (ifindex && mtu < 0)
+        mtu = interface_value(argv[optind], "mtu");
     if (ifindex && rate <= 0) {
         fprintf(stderr, "Unknown link speed: set it with -g\n");
         return 1;
     }
 
-    if (!ifindex || count < 1 || count > MAX_CONNS || rounds < 1 || rounds > MAX_ROUNDS || mtu < 1000 ||
+    if (!ifindex || count < 1 || rounds < 1 || rounds > MAX_ROUNDS || mtu < 1000 ||
         !n_alphas || !n_betas) {
         fprintf(stderr,
                 "Usage: %s [options] INTERFACE\n"
                 "  -n COUNT      messages per round, from all nodes together (60)\n"
                 "  -r ROUNDS     rounds for each mode (100)\n"
-                "  -a A,A,...    alpha, values to try: ACKs may trigger a burst of t = alpha x minimum RTT (1)\n"
+                "  -a A,A,...    alpha, values to try: ACKs may book the link t = alpha x minimum RTT ahead (1)\n"
                 "  -b KB,KB,...  beta, values to try: link speed x t + beta may be in flight (1200)\n"
                 "  -t US         minimum RTT in microseconds (measured during the first baseline)\n"
                 "  -w KB         largest TCP window we assume a sender reaches (200)\n"
                 "  -g GBPS       rate limit for the traffic that ACKs trigger (link speed)\n"
-                "  -m MTU        MTU of the senders (9000)\n", argv[0]);
+                "  -m MTU        MTU of the senders (MTU of the interface)\n", argv[0]);
         return 1;
     }
 
@@ -316,17 +284,25 @@ int main(int argc, char **argv)
     sigaction(SIGTERM, &sa, NULL);
     signal(SIGPIPE, SIG_IGN);
 
-    struct ack_sched_bpf *skel = ack_sched_bpf__open();
-    const struct mode *attached = NULL;
+    // Each connection needs a file descriptor
+    struct rlimit files = {count + 100, count + 100};
+    struct conn *conns = calloc(count, sizeof(*conns));
+    double *times = calloc(count, sizeof(*times));
+
+    if (!conns || !times || setrlimit(RLIMIT_NOFILE, &files)) {
+        perror("Too many messages");
+        return 1;
+    }
+
+    struct sched_config config = {
+        .port = PORT, .msg_size = MSG_SIZE, .rate_gbps = rate, .mtu = mtu, .max_window = window_kb * 1000,
+    };
+    struct ack_sched_bpf *skel = sched_load(&config);
+    const char *interface = argv[optind], *attached = NULL;
+    double rtt = 0; // the minimum RTT, known after the first baseline
     int listener = -1;
 
-    if (!skel)
-        return 1;
-    skel->rodata->rate_gbps = rate;
-    skel->rodata->mtu = mtu;
-    skel->rodata->max_window = window_kb * 1000;
-    skel->rodata->initial_window = 10 * (mtu - 52); // Linux starts with 10 packets
-    if (ack_sched_bpf__load(skel) || ack_sched_bpf__attach(skel)) {
+    if (!skel) {
         fprintf(stderr, "Could not load the eBPF program (run with sudo?)\n");
         goto out;
     }
@@ -335,7 +311,7 @@ int main(int argc, char **argv)
     listener = socket(AF_INET, SOCK_STREAM, 0);
     setsockopt(listener, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
     setsockopt(listener, SOL_SOCKET, SO_RCVBUF, &rcvbuf, sizeof(rcvbuf));
-    if (bind(listener, (struct sockaddr *)&addr, sizeof(addr)) || listen(listener, MAX_CONNS)) {
+    if (bind(listener, (struct sockaddr *)&addr, sizeof(addr)) || listen(listener, SOMAXCONN)) {
         perror("listen");
         goto out;
     }
@@ -349,20 +325,19 @@ int main(int argc, char **argv)
                             !strcmp(modes[to].qdisc, group->qdisc); to++)
             ;
         if (group->qdisc) {
-            if (attach(argv[optind], group)) {
-                fprintf(stderr, "Could not attach %s to %s\n", group->qdisc, argv[optind]);
+            if (sched_attach(interface, group->qdisc)) {
+                fprintf(stderr, "Could not attach %s to %s\n", group->qdisc, interface);
                 goto out;
             }
-            attached = group;
+            attached = group->qdisc;
         }
         // Rounds below 0 are for warming up. They also let the queues see new connections.
         for (int r = -5; r < rounds; r++) {
             for (struct mode *m = group; m < &modes[to]; m++) {
-                double times[MAX_CONNS], merged = 0;
+                double merged = 0;
 
-                skel->bss->burst_ns = m->burst_us * 1000;
-                skel->bss->threshold = m->threshold * 1000;
-                if (stop || run_round(argv[optind], listener, count, times, &merged))
+                sched_set_limits(skel, rtt, m->burst_us, m->threshold);
+                if (stop || run_round(interface, listener, conns, count, times, &merged))
                     goto out;
                 if (r < 0)
                     continue;
@@ -374,13 +349,12 @@ int main(int argc, char **argv)
             }
         }
         if (attached)
-            detach(ifindex, attached);
+            sched_detach(interface, attached);
         attached = NULL;
 
         // The first baseline has measured the minimum RTT, so now we can calculate the limits
         if (from == 0) {
-            double rtt = set_rtt ? set_rtt : min_rtt;
-
+            rtt = set_rtt ? set_rtt : min_rtt;
             printf("Minimum RTT: %.0f us (%s)\n", rtt, set_rtt ? "set with -t" : "measured");
             for (struct mode *m = modes; m < &modes[n_modes]; m++) {
                 m->burst_us = m->alpha * rtt;
@@ -416,7 +390,9 @@ out:
     if (listener >= 0)
         close(listener);
     if (attached)
-        detach(ifindex, attached);
+        sched_detach(interface, attached);
     ack_sched_bpf__destroy(skel);
+    free(conns);
+    free(times);
     return err;
 }

@@ -1,4 +1,4 @@
-// Sender (node1, node2, node3): plain TCP, no eBPF.
+// Test sender (node1, node2, node3): plain TCP, no eBPF.
 // Each round: connect, wait for the receiver's go signal, send one message.
 // Runs until Ctrl+C, so the receiver can be restarted.
 #include <arpa/inet.h>
@@ -6,9 +6,13 @@
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <sys/resource.h>
 #include <sys/socket.h>
 #include <unistd.h>
-#include "../common.h"
+
+// The same as in receiver.c
+#define PORT 9000
+#define MSG_SIZE 500000 // bytes per message
 
 static char msg[MSG_SIZE];
 
@@ -56,6 +60,13 @@ int main(int argc, char **argv)
     if (argc < 2 || argc > 3 || count < 1 || inet_pton(AF_INET, argv[1], &addr.sin_addr) != 1) {
         fprintf(stderr, "Usage: %s RECEIVER_IP [MESSAGES_AT_ONCE]\n", argv[0]);
         return 1;
+    }
+    // Each connection needs a file descriptor: use as many as the system allows
+    struct rlimit files;
+
+    if (!getrlimit(RLIMIT_NOFILE, &files)) {
+        files.rlim_cur = files.rlim_max;
+        setrlimit(RLIMIT_NOFILE, &files);
     }
     signal(SIGPIPE, SIG_IGN);
     printf("Sending %d message(s) at once to %s. Press Ctrl+C to stop.\n", count, argv[1]);
