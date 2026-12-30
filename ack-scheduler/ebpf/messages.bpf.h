@@ -8,11 +8,11 @@
 #include "common.bpf.h"
 
 #define MAX_QUEUES 128
+#define LATE_RTTS 5 // data that is late by more than this many minimum RTTs will not come, see expect
 
 // State shared by all queues, if there are several. Each number has its own cache line, so that a CPU that
 // changes one does not slow down CPUs that use another.
 struct {
-    __s64 in_flight __attribute__((aligned(64))); // estimated bytes on their way to us
     __u64 link_free __attribute__((aligned(64))); // when the link has carried the traffic triggered so far
     __u32 active[8] __attribute__((aligned(64))); // messages that still need ACKs, at each of 8 levels of progress
     __u32 numbered __attribute__((aligned(64)));  // message numbers used at least once
@@ -57,8 +57,6 @@ struct msg {
     __u64 last;          // when data last arrived
     __u64 due;           // when all bytes that it was granted should have arrived
     struct flow_key key; // its connection
-    __u32 level;         // position in `unfinished` (one queue)
-    bool ranked;         // is it in there?
     __u32 counted;       // its counter in shared.active, plus 1. 0 if it is not counted
 } __attribute__((aligned(64)));
 
@@ -189,8 +187,8 @@ static __always_inline void free_number(__u32 id)
     bpf_map_push_elem(&free_numbers, &id, BPF_ANY);
 }
 
-// A message has lost its place. Defined by each scheduler, to remove what it knows about it.
-static __always_inline void forget(struct msg *m, __u32 id);
+// An ACK was held for this long. Defined by each scheduler, for its statistics.
+static __always_inline void count_delay(__u64 ns);
 
 // The progress of a message in 8 levels, which all queues can compare
 static __always_inline __u32 coarse_level(struct msg *m)
@@ -223,35 +221,23 @@ static __always_inline void count_active(struct msg *m, __u32 id)
         count_at(m, 0);
 }
 
-// How many bytes may be in flight for an ACK of this message to go? Like three colors:
-//   green   below a quarter of the threshold: the link could run empty, so every ACK may go
-//   yellow  below the threshold: only ACKs of good messages may go
-//   red     above it: none may go, or with one queue, only those of the best message
-// A message is good if no message that still needs ACKs is at a higher level. So worse messages
-// only fill the link, and do not take bandwidth from those that can finish soon.
-static __always_inline __u32 limit_of(struct msg *m)
+// A message is good if no message that still needs ACKs is at a higher level
+static __always_inline bool is_good(struct msg *m)
 {
     __u32 best = 0, i;
 
     for (i = 1; i < 8; i++)
         if (*(volatile __u32 *)&shared.active[i])
             best = i;
-    return coarse_level(m) >= best ? threshold : threshold / 4;
+    return coarse_level(m) >= best;
 }
 
-// Take the place away from a message. Its missing bytes are no longer on their way. If several
-// CPUs try this at once, only one succeeds.
+// Take the place away from a message. If several CPUs try this at once, only one succeeds.
 static __always_inline void evict(struct msg *m, __u32 id)
 {
-    __u32 missing;
-
     if (__sync_val_compare_and_swap(&m->id, id, 0) != id)
         return;
-    forget(m, id);
     count_at(m, 0);
-    missing = raise(&m->received, m->granted);
-    if (missing)
-        __sync_fetch_and_add(&shared.in_flight, -(__s64)missing);
     bpf_map_delete_elem(&flows, &m->key);
     id += MAX_MSGS;
     free_number(id >= MAX_MSGS ? id : id + MAX_MSGS); // after 4 billion messages, skip 0
@@ -291,7 +277,6 @@ static __always_inline struct msg *admit(struct sk_buff *skb, struct flow_key *k
     m->start = next - bytes;
     m->received = m->granted = m->released = 0;
     m->starting = total == bytes;
-    m->ranked = false;
     m->last = now;
     m->key = *key;
     m->id = *id;
@@ -381,9 +366,6 @@ static __always_inline struct msg *classify(struct sk_buff *skb, __u64 now, __u3
     if (arrived)
         m->last = now;
 
-    // Granted bytes are on their way from now on, arrived bytes no longer
-    if (granted != arrived)
-        __sync_fetch_and_add(&shared.in_flight, (__s64)granted - arrived);
     if (first && granted > bytes)
         reserve(granted - bytes, now); // the rest of the first packets
     count_active(m, *id);
@@ -394,7 +376,7 @@ static __always_inline struct msg *classify(struct sk_buff *skb, __u64 now, __u3
 }
 
 // Remember when the bytes granted to a message should have arrived: when the link has carried
-// everything planned, plus the time for as many bytes as may be in flight.
+// everything planned, plus a few RTTs because data can be late.
 static __always_inline void expect(struct queue *q, __u32 index, struct msg *m, __u32 id, __u64 now)
 {
     __u32 key = index * MAX_MSGS + (q->due_out + q->due_len) % MAX_MSGS;
@@ -403,7 +385,7 @@ static __always_inline void expect(struct queue *q, __u32 index, struct msg *m, 
 
     if (!e || m->granted <= m->received)
         return;
-    e->due = m->due = (free > now ? free : now) + time_on_link(threshold);
+    e->due = m->due = (free > now ? free : now) + LATE_RTTS * (__u64)min_rtt_ns;
     e->id = id;
     q->due_len++;
 }
@@ -429,8 +411,8 @@ static __always_inline void correct(struct queue *q, __u32 index, __u64 now)
 
         __u32 granted = m->granted, received = m->received;
 
-        if (granted > received && __sync_val_compare_and_swap(&m->granted, granted, received) == granted)
-            __sync_fetch_and_add(&shared.in_flight, -(__s64)(granted - received));
+        if (granted > received)
+            __sync_val_compare_and_swap(&m->granted, granted, received);
     }
 }
 
@@ -457,13 +439,12 @@ static __always_inline void grant(struct msg *m, __u32 id, __u32 trigger, __u32 
     raise(&m->released, received);
 
     // Another CPU may have granted bytes since we calculated `trigger`. Never count more than the
-    // message has, because those bytes would stay in in_flight forever.
+    // message has.
     __u32 target = m->granted + trigger;
     __u32 granted = trigger ? raise(&m->granted, target < msg_size ? target : msg_size) : 0;
 
     if (!granted)
         return;
-    __sync_fetch_and_add(&shared.in_flight, granted);
     reserve(granted, now);
     count_active(m, id);
 }
@@ -546,4 +527,90 @@ static __always_inline int hold(struct queue *q, __u32 index, struct held_ack *h
     if (skb)
         bpf_qdisc_skb_drop(skb, to_free); // the one that it replaces
     return NET_XMIT_SUCCESS;
+}
+
+// The limiter: may an ACK that triggers `trigger` bytes go now? If not, `retry` is the time to ask again.
+//
+// It uses only the planned work: the time that the link still needs for everything that ACKs have
+// triggered so far (link_free - now, see reserve). This is also how much data is buffered, as time. Like
+// three colors:
+//   green   no planned work: the link would run empty, so every ACK may go
+//   yellow  up to t: only ACKs of good messages may go
+//   red     more than t: none may go
+// So worse messages only fill the link when the good ones leave room. The bytes of this ACK do not count,
+// so a single ACK may book more than t, but then the next one waits longer. On average, ACKs trigger no
+// more than the link can carry.
+//
+// If an ACK would have to wait for less than t / 16 (about 2 us at 100 Gb/s), it goes now. So we need no timers
+// that are too short to be worth it, and the link is not idle because a timer fires late.
+//
+// Checking and counting (grant) are separate steps. With several queues there is no lock between them, so
+// two CPUs may both see room and both send. The plan may be exceeded a little, but no CPU has to wait.
+static __always_inline bool may_go(struct msg *m, __u32 trigger, __u64 now, __u64 *retry)
+{
+    __u64 free, until;
+
+    if (!trigger)
+        return true;
+    free = *(volatile __u64 *)&shared.link_free; // read it once, other CPUs may change it
+    until = now + (is_good(m) ? burst_ns : 0);
+    if (free <= until + burst_ns / 16)
+        return true;
+    *retry = now + (free - until);
+    return false;
+}
+
+// May a new ACK go at once? Not if this queue holds an ACK of a better message, or if other packets are
+// queued (`others`). Then it is held, even if it may go: dequeue sends the best ACK first, and the other
+// packets last. Packets with data of ours, and ACKs that trigger nothing, always go.
+static __always_inline bool may_go_first(struct queue *q, struct msg *m, __u32 trigger, bool data, bool others,
+                                         __u64 now)
+{
+    __u64 retry;
+
+    if (data || !trigger)
+        return true;
+    if (others || (q->held.levels && best_level(&q->held) > level_of(m->received)))
+        return false;
+    return may_go(m, trigger, now, &retry);
+}
+
+// Take the best held ACK of this queue, if it may go now. If not, `retry` is the time to look again.
+static __always_inline struct sk_buff *next_ack(struct queue *q, __u32 index, struct Qdisc *sch, __u64 *retry)
+{
+    struct held_ack *h = q->held.levels ? held_ack(index, q->oldest) : NULL;
+    __u64 now, deadline;
+    bool late;
+
+    if (!h)
+        return NULL;
+    now = bpf_ktime_get_ns();
+    correct(q, index, now);
+
+    // Safety net, in case our estimates are wrong (for example after packet loss): an ACK that has
+    // waited for max_hold() goes first
+    deadline = h->time + max_hold();
+    late = now >= deadline;
+    if (!late)
+        h = held_ack(index, rank_best(&q->held));
+
+    struct msg *m = h ? msg_of(h->id) : NULL;
+
+    if (!m)
+        return NULL;
+    if (m->id != h->id)
+        return take(q, index, h, sch); // its message has lost its place: this ACK triggers nothing
+
+    // Other ACKs of this message may have been sent in the meantime, so calculate it again
+    __u32 trigger = trigger_for(m, h->received);
+
+    if (!late && !may_go(m, trigger, now, retry)) {
+        if (*retry > deadline)
+            *retry = deadline;
+        return NULL;
+    }
+    grant(m, h->id, trigger, h->received, now);
+    expect(q, index, m, h->id, now);
+    count_delay(now - h->time);
+    return take(q, index, h, sch);
 }

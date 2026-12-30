@@ -29,8 +29,8 @@
 struct mode {
     const char *name;
     const char *qdisc; // NULL for the interface's default queues
-    double alpha;      // ACKs may book the link t = alpha x minimum RTT ahead, 0 if the mode has no limiter
-    double beta;       // KB. Its threshold for the bytes in flight is link speed x t + beta.
+    double alpha;      // t = alpha x minimum RTT, 0 if the mode has no limiter. Priority: ACKs may book the link t ahead
+    double beta;       // KB. Only PAC: its threshold for the bytes in flight is link speed x t + beta
     double burst_us;   // t
     double threshold;  // KB
     double first[MAX_ROUNDS], last[MAX_ROUNDS], average[MAX_ROUNDS];
@@ -233,7 +233,7 @@ int main(int argc, char **argv)
         }
     }
 
-    // First the baselines, then each scheduler with each pair of alpha and beta
+    // First the baselines, then PAC with each pair of alpha and beta, and Priority with each alpha
     const struct mode schedulers[] = {
         {"PAC", "ack_pac"},
         {"Priority, one queue", "ack_prio"},
@@ -244,10 +244,12 @@ int main(int argc, char **argv)
     modes[n_modes++] = (struct mode){"TCP, empty eBPF, one queue", "ack_empty"};
     modes[n_modes++] = (struct mode){"TCP, empty eBPF, multi-queue", "ack_mq_empty"};
     for (int s = 0; s < 3; s++) {
-        for (int i = 0; i < n_alphas * n_betas; i++) {
+        int n = s == 0 ? n_betas : 1; // only PAC uses beta
+
+        for (int i = 0; i < n_alphas * n; i++) {
             modes[n_modes] = schedulers[s];
-            modes[n_modes].alpha = alphas[i / n_betas];
-            modes[n_modes++].beta = betas[i % n_betas];
+            modes[n_modes].alpha = alphas[i / n];
+            modes[n_modes++].beta = s == 0 ? betas[i % n] : 0;
         }
     }
 
@@ -270,7 +272,7 @@ int main(int argc, char **argv)
                 "  -n COUNT      messages per round, from all nodes together (60)\n"
                 "  -r ROUNDS     rounds for each mode (100)\n"
                 "  -a A,A,...    alpha, values to try: ACKs may book the link t = alpha x minimum RTT ahead (1)\n"
-                "  -b KB,KB,...  beta, values to try: link speed x t + beta may be in flight (1200)\n"
+                "  -b KB,KB,...  beta, values to try, only for PAC: link speed x t + beta may be in flight (1200)\n"
                 "  -t US         minimum RTT in microseconds (measured during the first baseline)\n"
                 "  -w KB         largest TCP window we assume a sender reaches (200)\n"
                 "  -g GBPS       rate limit for the traffic that ACKs trigger (link speed)\n"
@@ -373,8 +375,10 @@ int main(int argc, char **argv)
             timeouts += m->last[r] >= TIMEOUT_US;
 
         printf("%-28s ", m->name);
-        if (m->alpha)
+        if (m->beta)
             printf("%5g %5g %5.0f %6.0f ", m->alpha, m->beta, m->burst_us, m->threshold);
+        else if (m->alpha)
+            printf("%5g %5s %5.0f %6s ", m->alpha, "-", m->burst_us, "-");
         else
             printf("%5s %5s %5s %6s ", "-", "-", "-", "-");
         printf("%7.0f %7.0f %7.0f %6.1f %5.1f %8d\n", median(m->first, rounds), end, median(m->average, rounds),

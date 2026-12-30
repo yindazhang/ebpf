@@ -2,11 +2,8 @@
 // Version 2: one queue for each CPU, which compares messages approximately.
 //
 // Every hardware queue of the network card has its own instance, with its own lock. So
-// CPUs send ACKs in parallel. The rules are simpler than in version 1 (single_queue.bpf.c):
-//  1. An ACK that triggers no traffic goes at once.
-//  2. Limiter: an ACK waits until the link has room for the traffic that it triggers
-//     (limiter in common.bpf.h).
-//  3. Priority: there is less room for worse messages (limit_of in messages.bpf.h).
+// CPUs send ACKs in parallel. The rules are the same as in version 1 (single_queue.bpf.c), and both use
+// the same code for them (may_go in messages.bpf.h).
 //
 // A queue orders its own held ACKs exactly. To work with the other queues, it uses the
 // numbers in `shared`, which all CPUs update without a lock. They may be slightly out of
@@ -15,7 +12,6 @@
 
 #define FIRST_HANDLE 0x100     // queue i has the qdisc handle FIRST_HANDLE + i (ack_sched.h)
 #define QUEUE_SIZE 1024        // packets that may go at once, for each queue
-#define MIN_RETRY_NS 2000ULL   // an ACK that has to wait waits at least this long (2 us)
 
 char LICENSE[] SEC("license") = "GPL";
 
@@ -23,9 +19,9 @@ char LICENSE[] SEC("license") = "GPL";
 //
 //   mq_enqueue   classify    which message is it for, and how far is that message?
 //                trigger_for how many bytes would the ACK let the sender send?
-//                may_go      yes: grant (count these bytes) and push (send it now)
+//                may_go_first yes: grant (book these bytes) and push (send it now)
 //                            no:  hold it in held_acks
-//   mq_dequeue   next_ack    take the best held ACK, and ask may_go again
+//   mq_dequeue   next_ack    take the best held ACK, and ask may_go
 //                            yes: grant, take, and send it
 //                pop         otherwise send the packets that may go now. Nothing there: set a
 //                            timer to look again
@@ -51,26 +47,6 @@ struct {
 static __always_inline __u32 index_of(struct Qdisc *sch)
 {
     return ((sch->handle >> 16) - FIRST_HANDLE) % MAX_QUEUES;
-}
-
-// The decision: may an ACK that triggers `trigger` bytes go now? If not, `retry` is the time
-// to ask again. The checks are the rules at the top of this file.
-//
-// Checking and counting (grant) are separate steps, without a lock. So two CPUs may both
-// see room and both send. The limits may be exceeded a little, but no CPU has to wait.
-static __always_inline bool may_go(struct msg *m, __u32 trigger, __u64 now, __u64 *retry)
-{
-    // Rule 1: it triggers no traffic
-    if (!trigger)
-        return true;
-
-    // Rules 2 and 3: how long until there is room for this message?
-    __u64 wait = limiter(shared.link_free, shared.in_flight, limit_of(m), trigger, now);
-
-    if (!wait)
-        return true;
-    *retry = now + (wait > MIN_RETRY_NS ? wait : MIN_RETRY_NS);
-    return false;
 }
 
 // Add a packet to the end of those that may go at once. Drops it if there is no space.
@@ -108,9 +84,12 @@ static __always_inline struct sk_buff *pop(struct queue *q, __u32 index, struct 
     return bpf_kptr_xchg(&p->skb, NULL);
 }
 
-// We keep nothing else about a message
-static __always_inline void forget(struct msg *m, __u32 id)
+// Statistics
+static __always_inline void count_delay(__u64 ns)
 {
+    __sync_fetch_and_add(&shared.delayed_acks, 1);
+    if (ns > shared.max_delay_ns)
+        shared.max_delay_ns = ns;
 }
 
 // TCP on this CPU sends a packet: send it now, or hold it
@@ -119,7 +98,7 @@ int BPF_PROG(mq_enqueue, struct sk_buff *skb, struct Qdisc *sch, struct bpf_sk_b
 {
     __u32 index = index_of(sch), id = 0, received = 0;
     struct queue *q = bpf_map_lookup_elem(&queues, &index);
-    __u64 now = bpf_ktime_get_ns(), retry;
+    __u64 now = bpf_ktime_get_ns();
     struct msg *m;
     bool data = false;
 
@@ -146,11 +125,7 @@ int BPF_PROG(mq_enqueue, struct sk_buff *skb, struct Qdisc *sch, struct bpf_sk_b
 
     __u32 trigger = trigger_for(m, received);
 
-    // Hold the ACK even if it may go, if this queue holds one of a better message, or if other packets
-    // are queued. mq_dequeue then sends the best ACK first, and the other packets last.
-    bool behind = q->len || (q->held.levels && best_level(&q->held) > level_of(m->received));
-
-    if (data || (may_go(m, trigger, now, &retry) && (!trigger || !behind))) {
+    if (may_go_first(q, m, trigger, data, q->len, now)) {
         if (h->used) { // ACKs are cumulative: the new one makes the held one useless
             old = take(q, index, h, sch);
             if (old)
@@ -164,50 +139,6 @@ int BPF_PROG(mq_enqueue, struct sk_buff *skb, struct Qdisc *sch, struct bpf_sk_b
     }
 
     return hold(q, index, h, m, id, received, skb, now, sch, to_free); // the kernel calls mq_dequeue next
-}
-
-// Take the best held ACK of this queue, if it may go now. If not, `retry` is the time to look
-// again.
-static __always_inline struct sk_buff *next_ack(struct queue *q, __u32 index, struct Qdisc *sch, __u64 *retry)
-{
-    struct held_ack *h = q->held.levels ? held_ack(index, q->oldest) : NULL;
-    __u64 now, deadline;
-    bool late;
-
-    if (!h)
-        return NULL;
-    now = bpf_ktime_get_ns();
-    correct(q, index, now);
-
-    // Safety net, in case our estimates are wrong (for example after packet loss): an ACK that has
-    // waited for max_hold() goes first
-    deadline = h->time + max_hold();
-    late = now >= deadline;
-    if (!late)
-        h = held_ack(index, rank_best(&q->held));
-
-    struct msg *m = h ? msg_of(h->id) : NULL;
-
-    if (!m)
-        return NULL;
-
-    if (m->id != h->id)
-        return take(q, index, h, sch); // its message is complete: this ACK triggers nothing
-
-    // Other CPUs may have sent ACKs of this message in the meantime, so calculate it again
-    __u32 trigger = trigger_for(m, h->received);
-
-    if (!late && !may_go(m, trigger, now, retry)) {
-        if (*retry > deadline)
-            *retry = deadline;
-        return NULL;
-    }
-    grant(m, h->id, trigger, h->received, now);
-    expect(q, index, m, h->id, now);
-    __sync_fetch_and_add(&shared.delayed_acks, 1);
-    if (now - h->time > shared.max_delay_ns)
-        shared.max_delay_ns = now - h->time;
-    return take(q, index, h, sch);
 }
 
 // The kernel asks this queue for the next packet: after an enqueue, after each packet that

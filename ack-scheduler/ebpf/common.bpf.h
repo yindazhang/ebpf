@@ -88,11 +88,13 @@ const volatile __u32 rate_gbps __weak;      // bandwidth that ACKs may fill
 const volatile __u32 max_window __weak;     // largest window we assume a sender reaches
 const volatile __u32 initial_window __weak; // bytes a sender sends before its first ACK
 
-// The two parameters of the limiter below. Set by sched_set_limits in ack_sched.h:
-__u64 burst_ns __weak;  // t = alpha x minimum RTT
-__u32 threshold __weak; // allowed in-flight bytes = bandwidth x t + beta
+// Priority: t = alpha x minimum RTT, how far ahead ACKs may book the link. Set by sched_set_limits in ack_sched.h
+__u64 burst_ns __weak;
 
-// The minimum RTT itself: the RTT without delayed ACKs, for PAC. Also set by sched_set_limits.
+// Only for PAC: allowed in-flight bytes = bandwidth x t + beta. Also set by sched_set_limits.
+__u32 threshold __weak;
+
+// The minimum RTT itself: the RTT without delayed ACKs. Also set by sched_set_limits.
 __u32 min_rtt_ns __weak;
 
 // A place in a map that can hold one packet
@@ -180,27 +182,6 @@ static __always_inline __u64 max_hold(void)
     __u64 ns = MAX_HOLD_NS * 100 / rate_gbps;
 
     return ns < STALE_NS / 2 ? ns : STALE_NS / 2;
-}
-
-// The limiter: how long must an ACK wait that triggers `trigger` bytes? 0 if it may go now.
-//
-// It answers with the longer of two times:
-//  - Until the link is not booked too far ahead. link_free is a clock that runs ahead of the
-//    real time: the link is booked until then. Every byte that we trigger moves it forward by
-//    the time that the byte needs on the link. An ACK may go if the clock is at most t ahead,
-//    not counting the bytes of this ACK. So a single ACK may trigger more than bandwidth x t,
-//    but then the next one waits longer. On average, we trigger no more than the link can carry.
-//  - Until there is room in flight. The clock assumes that data arrives on time. in_flight
-//    counts what has really not arrived yet. It must be below `limit`, which is lower for worse
-//    messages (limit_of in messages.bpf.h). If not, we wait until the link can have delivered
-//    the excess and as much as the ACK triggers. Before that, there is no use in looking again.
-static __always_inline __u64 limiter(__u64 link_free, __s64 in_flight, __u32 limit, __u32 trigger, __u64 now)
-{
-    __u64 allowed = now + burst_ns;
-    __u64 ahead = link_free > allowed ? link_free - allowed : 0;
-    __u64 late = in_flight >= limit ? time_on_link(in_flight - limit + trigger) : 0;
-
-    return ahead > late ? ahead : late;
 }
 
 // Progress of a message as a level: 0 (nothing received) to 63 (almost complete)

@@ -18,7 +18,7 @@ To write another test, include `ebpf/ack_sched.h`. `test/receiver.c` is an examp
 
     struct sched_config config = {.port = 9000, .msg_size = 500000, .rate_gbps = 10, .mtu = 1500, .max_window = 200000};
     struct ack_sched_bpf *skel = sched_load(&config);
-    sched_set_limits(skel, 35, 35, 1244);     // minimum RTT and t in microseconds, limit in KB
+    sched_set_limits(skel, 35, 35, 1244);     // minimum RTT and t in microseconds, limit in KB (only PAC)
     sched_attach("eth1", "ack_mq_prio");      // or ack_prio, ack_pac
     ...
     sched_detach("eth1", "ack_mq_prio");
@@ -47,16 +47,15 @@ It compares:
 
 Empty eBPF and Priority run in both versions, one queue and multi-queue.
 
-Priority has one limiter with two parameters, alpha and beta. The receiver calculates from them:
+Priority has one parameter, alpha. PAC also has beta. The receiver calculates from them:
 
-    t     = alpha x minimum RTT             how far ahead ACKs may book the link
-    limit = link speed x t + beta           bytes that may be in flight
+    t     = alpha x minimum RTT             how far ahead ACKs may book the link (Priority)
+    limit = link speed x t + beta           bytes that may be in flight (PAC)
 
 The link speed is read from the interface. The minimum RTT is the smallest one that TCP measures
-when a connection opens, over all connections of the first baseline. Beta (in KB) is the buffer that
-keeps the link busy although data arrives in bursts. Set them with `-a` and `-b`. Several values can
-be compared in one run: `-a 0.5,1,2 -b 800,1200` tries all 6 pairs. The table shows `t` in
-microseconds and `limit` in KB. PAC uses only the limit and the minimum RTT. With few rounds, the measured minimum RTT
+when a connection opens, over all connections of the first baseline. Set the parameters with `-a` and
+`-b` (in KB). Several values can be compared in one run: `-a 0.5,1,2`. The table shows `t` in
+microseconds and `limit` in KB. With few rounds, the measured minimum RTT
 is a little too high. To use the same value in every run, set it with `-t`, such as `-t 28`.
 
 Times are taken on node0 only, from the go signal until the program has read the
@@ -78,12 +77,12 @@ For options, run `./test/receiver` without arguments.
 | Queues | One for all CPUs | One for each CPU, under `mq` |
 | Sending | One CPU at a time | All CPUs in parallel |
 | Comparing messages | Exact | Exact within a queue, approximate between queues |
-| Best message | Ignores the bytes in flight | Obeys the limit |
 | Unfinished messages | At most 4096. The others are sent without scheduling | Same |
 | Messages on one connection | All, if each has `MSG_SIZE` bytes | Same |
 
-In the multi-queue version, the queues share only three things, updated without a lock: the time when the
-link is free and the bytes in flight (limiter), and how many messages still need ACKs at each of 8 levels of
+Both versions use the same code to decide which ACK may go (`may_go` in `messages.bpf.h`).
+In the multi-queue version, the queues share only two things, updated without a lock: the time when the
+link is free (limiter), and how many messages still need ACKs at each of 8 levels of
 progress (priority). These may be slightly out of date.
 A queue cannot wake another one, so a queue that holds ACKs sets a timer to look again.
 
@@ -93,11 +92,12 @@ sends much data itself. `run.sh` compares both.
 
 ## The PAC baseline
 
-`pac.bpf.c` follows the paper. Like our scheduler, it releases an ACK only if the in-flight
+`pac.bpf.c` follows the paper. It releases an ACK only if the in-flight
 bytes stay below the threshold. The differences:
 
 | | PAC | Priority |
 |---|---|---|
+| Limit | Bytes in flight | Planned work of the link |
 | Order | Flows below 20 KB first, then round robin | Fewest bytes left first |
 | Message size | Unknown | Known |
 | ACKs kept | All | Newest of each message |
@@ -114,23 +114,20 @@ Without it, PAC waits for data that never comes, until the flow has been idle fo
 This is how Priority works.
 
 - Messages are ordered by bytes left, fewest first.
-- One limiter decides how long an ACK must wait (`limiter` in `common.bpf.h`), also without
-  congestion. It takes the longer of two times:
-  - until the link is not booked too far ahead: at most `t`, not counting this ACK. So on average,
-    the ACKs trigger no more than the link's bandwidth (`-g`, default: link speed).
-  - until there is room in flight: `in-flight bytes + bytes it triggers <= limit`. This matters
-    when data arrives later than planned.
-- One queue: ACKs of the first message in that order have to wait only for the first of these.
-- There is less room for worse messages (`limit_of` in `messages.bpf.h`), like three colors:
+- One limiter decides whether an ACK may go (`may_go` in `messages.bpf.h`), also without
+  congestion. It uses only the **planned work**: the time that the link still needs for all data that ACKs have
+  triggered so far. Every released ACK adds the bytes that it triggers, and the work goes down as time passes.
+  So on average, the ACKs trigger no more than the link's bandwidth (`-g`, default: link speed).
+- The planned work is also how much data is buffered, as time. Like three colors:
 
-  | Bytes in flight | Which ACKs may go |
+  | Planned work | Which ACKs may go |
   |---|---|
-  | Green: below a quarter of the limit | All, because the link could run empty |
-  | Yellow: up to the limit | Only those of good messages |
-  | Red: above the limit | None. With one queue, those of the best message |
+  | Green: none | All, because the link would run empty |
+  | Yellow: up to `t` | Only those of good messages |
+  | Red: more than `t` | None |
 
   A message is good if no message that still needs ACKs is at a higher one of 8 levels of progress.
-- An ACK that has to wait sleeps until the link can have delivered enough bytes. A queue cannot wake another
+- An ACK that has to wait sleeps until enough planned work is done. A queue cannot wake another
   one, so this is a timer.
 - A message holds only its newest ACK, because ACKs are cumulative.
 - No ACK is held longer than about 10 ms at 100 Gb/s, and longer on slower links, but at most 50 ms
@@ -144,8 +141,10 @@ This is how Priority works.
 - The first 10 packets of each connection need no ACK, so they cannot be delayed: about 89 KB at MTU 9000,
   14 KB at MTU 1500. On a connection that has sent messages before, it is a whole window, often more. So the
   gain is much smaller there.
-- In-flight bytes are an estimate. If it is too high, ACKs are held while the link is idle, until the missing
-  bytes are overdue and stop counting (`correct` in `messages.bpf.h`).
+- The planned work is an estimate, which assumes that data arrives on time. The limiter does not notice data that
+  is late, for example because it waits in the switch.
+- How much an ACK triggers is also an estimate. If it is too high, the link is idle for a moment. Bytes that do
+  not arrive in time stop counting for their message (`correct` in `messages.bpf.h`).
 - With one queue, only one CPU can send at a time. At 100 Gb/s that costs throughput even if the queue
   does nothing, and also with the single queues of Linux itself (fq, sfq). At 10 Gb/s it does not.
 - The rate limit costs about 4 Gb/s at 100 Gb/s. At 10 Gb/s, Priority reaches the same throughput as TCP.

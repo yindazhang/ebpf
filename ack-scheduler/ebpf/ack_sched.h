@@ -42,7 +42,8 @@ static struct ack_sched_bpf *sched_load(const struct sched_config *config)
     return skel;
 }
 
-// Set the limits of the limiter. They can change at any time.
+// Set the limits. They can change at any time. Priority uses the minimum RTT and burst_us (t), PAC
+// the minimum RTT and the threshold.
 static void sched_set_limits(struct ack_sched_bpf *skel, double min_rtt_us, double burst_us, double threshold_kb)
 {
     skel->bss->min_rtt_ns = min_rtt_us * 1000;
