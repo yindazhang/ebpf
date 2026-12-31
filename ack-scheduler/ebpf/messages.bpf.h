@@ -1,5 +1,5 @@
 // Shared by the Priority schedulers (single_queue, multi_queue): which messages we schedule, how
-// far they are, and which ACKs are held. The schedulers decide when an ACK may go.
+// far they are, which ACKs are held, and when an ACK may go (may_go).
 //
 // Only one of them is attached at a time, so they share the maps too. The one-queue version uses
 // only queue 0. It needs no atomic operations, but they do no harm.
@@ -8,7 +8,7 @@
 #include "common.bpf.h"
 
 #define MAX_QUEUES 128
-#define LATE_RTTS 5 // data that is late by more than this many minimum RTTs will not come, see expect
+#define LATE_RTTS 5 // stop waiting for data that is late by more than this many minimum RTTs, see expect
 
 // State shared by all queues, if there are several. Each number has its own cache line, so that a CPU that
 // changes one does not slow down CPUs that use another.
@@ -390,8 +390,9 @@ static __always_inline void expect(struct queue *q, __u32 index, struct msg *m, 
     q->due_len++;
 }
 
-// Bytes that have not arrived by then do not exist: the sender has no more data, or a smaller
-// window than we thought. Stop counting them. If they arrive after all, classify counts them.
+// Bytes that have not arrived by then probably do not exist: the sender has no more data, or a smaller
+// window than we thought. Stop counting them. They may also still wait in the switch, mostly on open
+// connections. If they arrive after all, classify counts them.
 static __always_inline void correct(struct queue *q, __u32 index, __u64 now)
 {
     int i;
@@ -541,7 +542,7 @@ static __always_inline int hold(struct queue *q, __u32 index, struct held_ack *h
 // so a single ACK may book more than t, but then the next one waits longer. On average, ACKs trigger no
 // more than the link can carry.
 //
-// If an ACK would have to wait for less than t / 16 (about 2 us at 100 Gb/s), it goes now. So we need no timers
+// If an ACK would have to wait for less than t / 16 (about 2 us if t is 33 us), it goes now. So we need no timers
 // that are too short to be worth it, and the link is not idle because a timer fires late.
 //
 // Checking and counting (grant) are separate steps. With several queues there is no lock between them, so

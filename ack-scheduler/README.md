@@ -29,7 +29,7 @@ To write another test, include `ebpf/ack_sched.h`. `test/receiver.c` is an examp
 From node0, which must be able to log in to the other nodes with SSH:
 
     ./run.sh                          # 20 messages at once from each node
-    ./run.sh 4 -r 50 -b 500,1000      # 4 from each node, with receiver options
+    ./run.sh 4 -r 50 -a 0.5,1         # 4 from each node, with receiver options
 
 `run.sh` builds everything, copies the sender to the nodes, and stops it at the end.
 To start the parts by hand instead:
@@ -127,6 +127,8 @@ This is how Priority works.
   | Red: more than `t` | None |
 
   A message is good if no message that still needs ACKs is at a higher one of 8 levels of progress.
+  An ACK that would have to wait for less than `t / 16` (about 2 us) goes at once, because such a short timer is
+  not worth it.
 - An ACK that has to wait sleeps until enough planned work is done. A queue cannot wake another
   one, so this is a timer.
 - A message holds only its newest ACK, because ACKs are cumulative.
@@ -142,7 +144,9 @@ This is how Priority works.
   14 KB at MTU 1500. On a connection that has sent messages before, it is a whole window, often more. So the
   gain is much smaller there.
 - The planned work is an estimate, which assumes that data arrives on time. The limiter does not notice data that
-  is late, for example because it waits in the switch.
+  is late, for example because it waits in the switch. This matters on connections that have sent messages before:
+  at 10 Gb/s, Priority is only about 10% better than TCP there, instead of 33-35%, and about 10% of the rounds
+  have a timeout.
 - How much an ACK triggers is also an estimate. If it is too high, the link is idle for a moment. Bytes that do
   not arrive in time stop counting for their message (`correct` in `messages.bpf.h`).
 - With one queue, only one CPU can send at a time. At 100 Gb/s that costs throughput even if the queue

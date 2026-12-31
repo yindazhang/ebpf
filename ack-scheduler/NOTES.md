@@ -37,7 +37,8 @@ Needs one receiver (node0) and at least one sender, connected by a fast network.
    | Rate limit | option `-g` | link speed | read from the interface |
    | MTU | option `-m` | MTU of the card | read from the interface |
    | Minimum RTT | option `-t` | measured in every run | to fix it: the smallest value printed in several runs of 50 rounds |
-   | Alpha and beta | options `-a`, `-b` | 1, 1200 (KB), good at 10 and at 100 Gb/s | try several, such as `-a 0.5,1,2 -b 800,1200,1600` |
+   | Alpha (Priority and PAC) | option `-a` | 1, good at 10 and at 100 Gb/s | try several, such as `-a 0.5,1,2` |
+   | Beta (only PAC) | option `-b` | 1200 (KB), good at 10 and at 100 Gb/s | try several, such as `-b 800,1200,1600` |
 
    **`IFACE` must be the experiment network, not the one that carries your SSH login:** its queues
    are replaced during a run.
@@ -66,7 +67,8 @@ After `kill -9`, the schedulers also stay registered, and the next run says "Cou
 ### 100 Gb/s servers
 
 4 CloudLab nodes, 64 CPUs, ConnectX-5 100 Gb/s, MTU 9000, kernel 7.0.0-56, cubic.
-500 KB messages, average completion time, one run of 50 rounds for each column pair:
+500 KB messages, average completion time, one run of 50 rounds for each column pair. **These are from an older
+version,** before the current limiter. They must be repeated (see TODO).
 
 | | 60 messages | Gb/s | 24 messages | Gb/s |
 |---|---|---|---|---|
@@ -83,43 +85,54 @@ After `kill -9`, the schedulers also stay registered, and the next run says "Cou
 ### 10 Gb/s servers
 
 4 CloudLab nodes, Xeon D-1548 (16 CPUs), ConnectX-3 (mlx4_en) 10 Gb/s, MTU 1500, kernel 7.0.0-56, cubic.
-500 KB messages, alpha 1, beta 1200. Each run has 50 rounds. Times in ms, ranges over 3 runs (60 messages)
-and 2 runs (24 messages). Timeouts are the sum over these runs.
+500 KB messages, alpha 1, PAC with beta 1200. Current version. Each run has 50 rounds. Times in ms, ranges over
+3 runs (60 messages) and 2 runs (24 messages). Timeouts are the sum over these runs.
 
 | 60 messages | First | Last | Average | Gb/s | GRO | Timeouts |
 |---|---|---|---|---|---|---|
-| TCP, no eBPF | 10.7-11.2 | 25.8-26.0 | 21.4-21.6 | 9.2-9.3 | 4.4-4.5 | 36 of 150 |
-| TCP, empty eBPF, one queue | 11.1-11.4 | 25.9 | 21.2-21.5 | 9.3 | 4.5-4.6 | 28 |
-| TCP, empty eBPF, multi-queue | 10.8-11.6 | 25.8-25.9 | 21.4-21.5 | 9.3 | 4.2-4.7 | 25 |
-| PAC | 11.0-12.0 | 25.9-26.0 | 21.4-21.7 | 9.2-9.3 | 4.4-4.7 | 25 |
-| **Priority, one queue** | 2.1-2.2 | 25.7 | **15.2** | 9.3 | 10.7-12.4 | 0 |
-| Priority, multi-queue | 2.5-2.7 | 25.7-25.8 | 16.0-16.4 | 9.3-9.4 | 8.8-10.5 | 0 |
+| TCP, no eBPF | 11.4-11.6 | 25.9-26.0 | 21.4-21.6 | 9.2-9.3 | 4.7-4.8 | 31 of 150 |
+| TCP, empty eBPF, one queue | 11.0-11.6 | 25.9-26.1 | 21.5 | 9.2-9.3 | 4.9-5.0 | 42 |
+| TCP, empty eBPF, multi-queue | 10.9-11.5 | 25.9-26.0 | 21.3-21.5 | 9.2-9.3 | 4.9 | 31 |
+| PAC | 10.8-11.3 | 25.8-26.0 | 21.3-21.5 | 9.2-9.3 | 5.2-5.3 | 31 |
+| **Priority, one queue** | 2.0 | 25.9-26.1 | **14.0** | 9.2-9.3 | 13.6-13.8 | 0 |
+| Priority, multi-queue | 2.3 | 25.9 | 14.2-14.3 | 9.3 | 10.9-11.1 | 0 |
 
 | 24 messages | First | Last | Average | Gb/s | GRO | Timeouts |
 |---|---|---|---|---|---|---|
-| TCP, no eBPF | 6.5-6.8 | 10.5 | 9.2 | 9.1-9.2 | 6.1 | 0 of 100 |
-| TCP, empty eBPF, one queue | 6.0-6.4 | 10.5-10.6 | 9.2-9.4 | 9.1-9.2 | 6.3-6.5 | 1 |
-| TCP, empty eBPF, multi-queue | 6.8-6.9 | 10.8-13.1 | 9.4 | 7.4-8.9 | 6.4-6.6 | 2 |
-| PAC | 6.8 | 10.6-10.7 | 9.3-9.4 | 9.0-9.1 | 6.7-6.9 | 5 |
-| **Priority, one queue** | 1.5 | 10.5 | **6.4** | 9.2 | 12.2-12.3 | 0 |
-| Priority, multi-queue | 1.8 | 10.5 | 6.5 | 9.1-9.2 | 11.0-11.1 | 0 |
+| TCP, no eBPF | 6.0-6.2 | 10.5-10.6 | 9.1-9.3 | 9.0-9.1 | 6.6-6.7 | 2 of 100 |
+| TCP, empty eBPF, one queue | 5.9-6.2 | 10.5-10.6 | 9.3 | 9.1 | 6.9-7.0 | 1 |
+| TCP, empty eBPF, multi-queue | 6.2 | 10.6 | 9.2-9.3 | 9.0 | 6.8-7.0 | 5 |
+| PAC | 5.8-6.2 | 10.5 | 9.2 | 9.1 | 7.5-7.7 | 2 |
+| **Priority, one queue** | 1.4 | 10.5 | **6.0** | 9.2 | 13.6 | 0 |
+| Priority, multi-queue | 1.5-1.7 | 10.5 | 6.2 | 9.1-9.2 | 11.3-11.6 | 0 |
 
-- Priority is 24-31% better than TCP, at the same throughput (9.1-9.4 Gb/s).
-- One queue is better than multi-queue here, the reverse of the 100 Gb/s servers. Probably because one CPU
+- Priority is 33-35% better than TCP, at the same throughput.
+- One queue is slightly better than multi-queue here, the reverse of the 100 Gb/s servers. Probably because one CPU
   is enough for 10 Gb/s, so the exact order counts more.
-- Beta 1200 works. One queue is about 5% better with 300 or 600 (300: slightly lower throughput), but
-  multi-queue is worse with 300. Beta 120 is far too small: Priority is slower than TCP, at 2-6 Gb/s.
-- These runs still had a hold limit of 10 ms on every link. With 60 messages or fewer, it makes no difference.
+- CPU time of node0 per round (60 messages): one queue 88-89 ms, multi-queue 114-115 ms, TCP 141 ms, PAC 149 ms.
 
-Bulk data from node0 to all senders at the same time (one TCP connection each, 60 messages):
+Open connections, which have sent messages before (60 messages at once, average time in ms). The schedulers always
+expect 500 KB:
+
+| | TCP | Priority, one queue | Priority, multi-queue |
+|---|---|---|---|
+| 500 KB | 21.7-21.8 | 19.3-19.7 | 19.3-20.3 |
+| 100 KB | 4.3 | 4.3-4.4 | 4.3-4.4 |
+| 1.3 MB | 56.9-57.1 | 54.4-56.1 | 54.8-56.5 |
+
+With 500 KB, about 10% of the rounds with Priority have a timeout (13 of 128), and none of 40 with TCP. See below for the
+reason.
+
+Bulk data from node0 to all senders at the same time (one TCP connection each, 60 messages). The rows of TCP are from
+earlier runs:
 
 | | Messages, average | Rounds with a timeout | Bulk data |
 |---|---|---|---|
 | TCP, no eBPF | 21.5 ms | 17 of 102 | 9.83 Gb/s |
 | TCP, empty eBPF, one queue | 25.7 ms | 13 of 97 | 9.84 Gb/s |
 | TCP, empty eBPF, multi-queue | 24.2 ms | 15 of 73 | 9.83 Gb/s |
-| Priority, one queue | 22.4 ms | 0 of 170 | 9.84 Gb/s |
-| **Priority, multi-queue** | **15.9 ms** | 0 of 230 | 9.83 Gb/s |
+| Priority, one queue | 25.0-25.3 ms | 0 of 40 | not measured again |
+| **Priority, multi-queue** | **15.1-15.9 ms** | 0 of 40 | not measured again |
 
 ## What we learned
 
@@ -127,22 +140,25 @@ Bulk data from node0 to all senders at the same time (one TCP connection each, 6
 
 Measured on the 10 Gb/s servers. It should hold on others too, but that is not tested yet.
 
-- **Worse messages get a lower limit (green, yellow, red).** Before, about half of the ACKs that trigger data
-  belonged to worse messages, although enough data was on its way. Old and new rules took turns, average time:
+- **Worse messages only fill the link when it has no planned work (green, yellow, red).** Without colors, about half
+  of the ACKs that trigger data belonged to worse messages, although enough data was on its way. The first version
+  with colors also limited the bytes in flight (a quarter of the limit for worse messages). The current one uses only
+  the planned work, which is simpler. Average time in ms:
 
-  | | One queue: before | Now | Multi-queue: before | Now |
-  |---|---|---|---|---|
-  | 60 messages | 15.1 ms | 14.1 ms | 16.2 ms | 14.4 ms |
-  | 24 messages | 6.4 ms | 6.1 ms | 6.6 ms | 6.3 ms |
-  | 60, open connections | 19.6 ms | 15.8 ms | 19.6 ms | 15.8 ms |
-  | 60, with bulk data from node0 | 21-23 ms | 23.7 ms | 16.1 ms | 15.5 ms |
+  | | One queue: no colors | With in-flight limit | Now | Multi-queue: no colors | With in-flight limit | Now |
+  |---|---|---|---|---|---|---|
+  | 60 messages | 15.1 | 14.0 | 14.0 | 16.2 | 14.3 | 14.2-14.3 |
+  | 24 messages | 6.4 | 6.1 | 6.0 | 6.6 | 6.3 | 6.2 |
+  | 60, open connections | 19.6 | 15.8-16.0 | 19.3-19.7 | 19.6 | 16.0-16.2 | 19.3-20.3 |
+  | 60, with bulk data from node0 | 21-23 | 21.1-24.1 | 25.0-25.3 | 16.1 | 15.3-15.6 | 15.1-15.9 |
 
-  Multi-queue also needs 20% less CPU time and about half of the timers. With bulk data from node0, the last
-  message finishes later (multi-queue 31 -> 35 ms).
-- **Why a quarter of the limit.** Half: 14.9 ms. Link speed x RTT: 15.1 ms, and the link runs partly empty.
-  Without the rate check (the clock), a quarter takes 14.8 instead of 14.4 ms, so we keep it.
-- **The message size must be right.** 100 KB messages on open connections take 4.2 ms if the schedulers know the
-  size, and 5.8 ms if they expect 500 KB (TCP: 4.3 ms).
+- **Known limit: open connections gain less.** Only the in-flight limit and a longer wait for late data (about 1 ms
+  instead of 5 minimum RTTs) together bring back 16 ms without timeouts. One of them alone does not. The probable reason: the
+  first window there is much larger than the 10 packets that we assume. The rest waits in the switch, and the
+  planned work does not include it. We keep the simpler limiter, because it is as good with new connections.
+- **A wrong message size no longer raises the average.** 100 KB messages on open connections take as long as with TCP, whether the
+  schedulers expect 100 or 500 KB (4.3-4.4 ms). With the in-flight limit it was 4.2 ms with the right size and 5.8 ms with
+  the wrong one. But timeouts are more frequent with the wrong size: 11 of 80 rounds, TCP 2 of 40.
 - **ACKs must go before other packets of node0.** Before, held ACKs were looked at only when no other packet
   was queued. With bulk data from node0 they starved, up to 6 s: multi-queue 26.7 ms, one queue about 2 s.
 - **Never hold packets that carry data.** Before, Priority treated data sent on port 9000 as an ACK, and dropped
@@ -153,17 +169,17 @@ Measured on the 10 Gb/s servers. It should hold on others too, but that is not t
 
   | 10 Gb/s, average time | 240 messages |
   |---|---|
-  | TCP | 96 ms |
-  | PAC | 96 ms |
+  | TCP | 94 ms |
+  | PAC | 93 ms |
   | Priority, one queue | 55 ms |
-  | Priority, multi-queue, 10 ms limit | 96-100 ms |
-  | Priority, multi-queue, now | 61 ms |
+  | Priority, multi-queue, 10 ms limit (older version) | 96-100 ms |
+  | Priority, multi-queue, now | 55 ms |
 - **Long tests run slower because the senders run out of free ports,** not because of a scheduler. Every message opens
   a connection, and a closed one keeps its port for 60 s. Above about 14000 on a node (of 28232), the gap between
   rounds grows from 2.4 to 18 ms. The times inside a round do not change. Wait a minute between long tests.
-- **One queue and multi-queue share `messages.bpf.h`.** Before, each had its own bookkeeping, and fixes in one were
-  missing in the other. With it, one queue also handles more than 64 messages: 120 at once take 31.6 ms, before
-  69.6 ms, TCP 48.0 ms.
+- **One queue and multi-queue share `messages.bpf.h`,** also the decision which ACK may go (`may_go`). Before, each had
+  its own code, and fixes in one were missing in the other. Since then, one queue also handles more than 64
+  messages: 120 at once took 31.6 ms, before 69.6 ms, TCP 48.0 ms (older version).
 - **Priority works like a cache that never evicts active messages.** A message gets one of 4096 places at its
   first ACK, and loses it only when it is complete, its connection closes, or no data arrives for 100 ms
   (`STALE_NS`). Without a free place, its ACKs are sent without scheduling.
@@ -171,21 +187,17 @@ Measured on the 10 Gb/s servers. It should hold on others too, but that is not t
   connections (11-89 packets at 10 Gb/s). Assuming slow start up to 200 KB made them slower than TCP (32 against 22 ms).
   Now an ACK of a later message counts as many bytes as it newly acknowledges.
 - **Bytes that never arrive must not count for long.** At the end of a message of another size we expect more bytes.
-  That made such messages 1.7-2.5 times slower than TCP. Now they stop counting about 1 ms after they were due.
-  This costs a part of the gain on open connections. 60 messages at once, 10 Gb/s, average time:
-
-  | | TCP | Multi-queue | Without this correction |
-  |---|---|---|---|
-  | New connections, 500 KB | 21.4 ms | 16.4 ms | 16.4 ms |
-  | Open connections, 500 KB | 21.8-22.1 ms | 21.2-21.4 ms | 18.7-18.8 ms |
-  | Open connections, 100 KB | 4.3 ms | 4.3 ms | 10.7 ms |
-  | Open connections, 1.3 MB | 56.5 ms | 56.7 ms | 95.6 ms |
+  In an older version, that made such messages 1.7-2.5 times slower than TCP. Now they stop counting 5 minimum RTTs after
+  they were due (`LATE_RTTS`), about 0.17 ms here.
 - **No loops over all messages in multi-queue.** Searching for the ACK that had waited 10 ms made dequeue slower with
   more messages: 1.1 us with 60, 3.4 us with 3000. Now held ACKs form a list, oldest first: 1.1 and 0.5 us. The check
   for broken connections looks at 64 messages at a time. Average completion times did not change.
 - **Test replies during and after a message,** not only one-way messages. PAC once stalled only when node0
   replied after the sender had closed its side.
+
 ### On the 100 Gb/s servers
+
+All of this was measured with older versions, before the current limiter.
 
 Not repeated on the 10 Gb/s servers, where some of it is different: a single queue is no bottleneck there, PAC
 is as fast as TCP, and node0's card reported no drops.
@@ -196,35 +208,26 @@ is as fast as TCP, and node0's card reported no drops.
 - **PAC is slower than TCP** because of its single queue, because it sends every ACK, and probably
   because round robin makes all messages finish late. Holding ACKs is not the reason: it is just as
   slow with a threshold so high that it never holds one.
-- **One limiter, two parameters:** t = alpha x minimum RTT, limit = link speed x t + beta. It replaces
-  the separate rate limit and threshold, and is as fast as they were.
+- **One limiter, two parameters (older version):** t = alpha x minimum RTT, limit = link speed x t + beta. It
+  replaced a separate rate limit and threshold, and was as fast. Now Priority uses only t, and PAC only the limit.
 - **Use the minimum RTT** (26-36 us with 50 rounds), not the median: with all connections opening
   at once, the median includes queueing and changes from run to run (57-84 us).
-- **Alpha 1, beta 1200 KB:** t of about 30 us and a limit of about 1600 KB. Smaller limits leave the link
-  idle at times (at t = 31 us, beta 800 is 2-4% slower). t = 60 us with the same limit is equally good.
-  t = 10 us is worse, because timers are never exact and unused time is lost. The card itself can
+- **Alpha 1, beta 1200 KB:** t of about 30 us and a limit of about 1600 KB. Smaller limits left the link
+  idle at times (at t = 31 us, beta 800 was 2-4% slower). t = 60 us with the same limit was equally good.
+  t = 10 us was worse, because timers are never exact and unused time is lost. The card itself can
   buffer only 262 KB (`dcb buffer show dev IFACE`).
 - **Checking in-flight bytes only every t** (token bucket refilled every 10-80 us) works too, but needs
   a larger limit, because new room is used only at the next refill. No faster, no simpler.
 - **Either limit is enough to hold ACKs.** Without both parts of the limiter, Priority is no better
   than TCP.
-- **What the multi-queue version needs to share.** `leader` (the best message, which ignored the
-  threshold) was not needed and is removed. The others are: without `waiting`, about half of the
-  gain is lost. Without `in_flight` and the threshold, the average looks almost the same, but node0's
-  card drops 3.7 times as many packets, and 12% of rounds have a TCP timeout instead of 2%
-  (60 messages, 720 rounds each). Lowering the rate limit to 95 does not fix that.
-- **Waiting for a better message:** an ACK used to sleep for (better ACKs x its own bytes), often past
-  the moment when the planned work of the link ran out. Now it sleeps for (better ACKs x 4 x MTU,
-  `ACK_PACKETS`), but at most until then. All rules took turns in every round, 240 rounds each:
-
-  | Wait | 60 messages | 24 messages |
-  |---|---|---|
-  | Old: own bytes, no bound | 1731 us | 816 us |
-  | Bound only | 1712 us | 820 us |
-  | 4 x MTU per better ACK, with bound (now) | 1708 us | 816 us |
-  | 140 KB per better ACK, with bound | 1714 us | 818 us |
-
-  So the bound helps a little with 60 messages (about 1%), and the size does not matter.
+- **What the multi-queue version needs to share.** Without the count of messages that still need ACKs (now
+  `active`), about half of the gain was lost. `leader` (the best message, which ignored the threshold) was not needed.
+- **Without the in-flight limit, check the drops.** In that older version, the average looked almost the same without
+  it, but node0's card dropped 3.7 times as many packets, and 12% of rounds had a TCP timeout instead of 2%
+  (60 messages, 720 rounds each). Lowering the rate limit to 95 did not fix that. The current limiter has no
+  in-flight limit either, but holds back worse messages more. So this must be tested again (see TODO).
+- **How long an ACK waits for a better message** hardly mattered: four rules differed by about 1% (1708-1731 us with 60
+  messages, 816-820 us with 24, 240 rounds each). Now an ACK of a worse message waits until no planned work is left.
 - **Compare small changes round by round:** separate runs differ by up to 10% because of packet loss,
   which hides or fakes differences of a few percent.
 - **Throughput is lost at the end of a round.** From about 2500 of 2850 us on (60 messages), no ACK is
@@ -266,8 +269,11 @@ soon as its message is complete (senders reconnect during the round, which slows
 - [ ] **Different message sizes:** the order assumes that all messages have `MSG_SIZE` bytes
       (`test/receiver.c`). Mixed sizes need the size of each message, for example from its first bytes.
 - [x] **Repeat on other servers**, all modes in one session: done on 10 Gb/s, see the results.
-- [ ] **Repeat on the 100 Gb/s servers:** much has changed since the results above. Check the throughput: a quarter of
-      the limit is about 400 KB there, close to what the link needs for one RTT (375 KB).
+- [ ] **Repeat on the 100 Gb/s servers:** much has changed since the results above. The current limiter has no
+      in-flight limit, so compare not only the average, but also the throughput, `timeouts` over many rounds, and
+      the drops of the card (`ethtool -S IFACE | grep rx_discards_phy`).
+- [ ] **Open connections:** Priority gains only about 10% there, with timeouts (see above). Idea, not tested: also
+      add data that arrives without being planned to the planned work.
 
 ## Rules we agreed on
 
