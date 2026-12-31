@@ -2,29 +2,57 @@ RECEIVER ?= 10.10.1.1
 # The network card with that address
 IFACE ?= $(shell ip -o -4 addr show | awk -v ip=$(RECEIVER) '{ sub("/.*", "", $$4); if ($$4 == ip) print $$2 }')
 
-all: sender receiver
+all: ../build/sender ../build/receiver
 
-sender: sender.c
-	$(CC) -O2 -Wall -pthread $< -o $@
+# The sender contains Thrift (libthrift.a), so that the other nodes need nothing
+../build/sender: sender.cc ../build/gen/Message.o
+	$(CXX) -O2 -Wall -pthread $^ -o $@ -l:libthrift.a
 
-receiver: receiver.c ../ebpf/ack_sched.h ../ebpf/ack_sched.skel.h
-	$(CC) -O2 -Wall $< -o $@ -lbpf
+../build/receiver: ../build/receiver.o ../build/server.o ../build/gen/Message.o
+	$(CXX) -pthread $^ -o $@ -lbpf -lthrift
+
+../build/receiver.o: receiver.c server.h ../ebpf/ack_sched.h ../build/ack_sched.skel.h
+	$(CC) -O2 -Wall -c $< -o $@
+
+../build/server.o: server.cc server.h ../build/gen/Message.o
+	$(CXX) -std=c++20 -O2 -Wall -c $< -o $@
+
+# Thrift generates the code of the service
+../build/gen/Message.o: message.thrift
+	mkdir -p $(@D)
+	thrift --gen cpp:no_skeleton -out $(@D) $<
+	$(CXX) -O2 -c $(@D)/Message.cpp -o $@
 
 # Always ask the other Makefile, which knows if the schedulers have changed
-../ebpf/ack_sched.skel.h: FORCE
+../build/ack_sched.skel.h: FORCE
 	@$(MAKE) -s -C ../ebpf
 FORCE:
 
-.PHONY: all run-sender run-receiver clean FORCE
+../build:
+	mkdir -p $@
+
+# Test each file in ebpf/ alone, as a normal program. This needs no kernel, no network and no sudo.
+UNITS := $(patsubst unit/%.c,%,$(wildcard unit/*.c))
+
+check: $(addprefix check-,$(UNITS))
+
+check-%: ../build/unit/%
+	@$< && echo "$*: ok"
+
+../build/unit/%: unit/%.c unit/fake.h $(wildcard ../ebpf/*.bpf.*)
+	@mkdir -p $(@D)
+	@$(CC) -O2 -Wall -Wno-attributes -Wno-unused -fno-strict-aliasing -pthread -I/usr/include/$(shell uname -m)-linux-gnu $< -o $@
+
+.PRECIOUS: ../build/unit/%
+.PHONY: all check run-sender run-receiver clean FORCE
 # On each sender, and on the receiver: COUNT is the number of messages at once
 run-sender: COUNT ?= 20
-run-sender: sender
-	./sender $(RECEIVER) $(COUNT)
+run-sender: ../build/sender
+	../build/sender $(RECEIVER) $(COUNT)
 
 run-receiver: COUNT ?= 60
-run-receiver: receiver
-	sudo ./receiver -n $(COUNT) $(IFACE)
+run-receiver: ../build/receiver
+	sudo ../build/receiver -n $(COUNT) $(IFACE)
 
 clean:
-	rm -f sender receiver
-	$(MAKE) -C ../ebpf clean
+	rm -rf ../build

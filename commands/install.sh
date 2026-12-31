@@ -27,6 +27,8 @@ PACKAGES=(
     libelf-dev zlib1g-dev pkg-config
     # Build tools
     cmake g++ make
+    # RPC, for the test
+    libthrift-dev thrift-compiler
     # RDMA
     libibverbs-dev ibverbs-providers ibverbs-utils perftest
     # Python
@@ -101,8 +103,4 @@ else
         git clone "https://github.com/yindazhang/$REPO_NAME.git"
     fi
 fi
-
-# Test the setup: build and run the eBPF example
-echo "Testing eBPF with ebpf-hello..."
-make -C "$WORK_DIR/$REPO_NAME/ebpf-hello" clean run
 )

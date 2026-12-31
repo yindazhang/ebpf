@@ -1,0 +1,148 @@
+// The RPC server of the test, with Thrift: one thread for each connection
+#include "server.h"
+#include <netinet/tcp.h>
+#include <chrono>
+#include <mutex>
+#include <semaphore>
+#include <thread>
+#include <vector>
+#include <thrift/protocol/TBinaryProtocol.h>
+#include <thrift/server/TThreadedServer.h>
+#include <thrift/transport/TBufferTransports.h>
+#include <thrift/transport/TServerSocket.h>
+#include <thrift/transport/TSocket.h>
+#include "../build/gen/Message.h"
+
+using namespace apache::thrift;
+using Clock = std::chrono::steady_clock;
+using Lock = std::lock_guard<std::mutex>;
+
+// All threads of a round wait at `round_start` and `round_end`. Each of them takes one permit. A sender enters the next
+// round only after all have left this one, so nobody can take the permit of another.
+static std::counting_semaphore<> round_start{0}, round_end{0};
+static std::counting_semaphore<> progress{0}; // one permit for each ready sender, and for each message
+
+// The current round. `lock` protects everything here.
+static std::mutex lock;
+static int count;                // messages per round
+static Clock::time_point start;  // of the current round
+static std::vector<double> done; // completion times
+static long bytes;
+static bool keep_open;
+static double min_rtt = 1e9;
+
+// Thrift calls these functions in the thread of each connection
+struct Handler : MessageIf {
+    void ready() override
+    {
+        progress.release();
+        round_start.acquire();
+    }
+
+    bool put(const std::string &data) override
+    {
+        {
+            Lock l(lock);
+
+            done.push_back(std::chrono::duration<double, std::micro>(Clock::now() - start).count());
+            bytes += data.size();
+        }
+        progress.release();
+        round_end.acquire(); // senders may connect again after the answer, which must not disturb the round
+        return keep_open;
+    }
+};
+
+struct NewConnection : server::TServerEventHandler {
+    void *createContext(std::shared_ptr<protocol::TProtocol> input, std::shared_ptr<protocol::TProtocol>) override
+    {
+        auto framed = std::dynamic_pointer_cast<transport::TFramedTransport>(input->getTransport());
+        auto socket = std::dynamic_pointer_cast<transport::TSocket>(framed->getUnderlyingTransport());
+        tcp_info info = {};
+        socklen_t size = sizeof(info);
+
+        if (!getsockopt(socket->getSocketFD(), IPPROTO_TCP, TCP_INFO, &info, &size) && info.tcpi_rtt) {
+            Lock l(lock);
+
+            min_rtt = std::min(min_rtt, (double)info.tcpi_rtt);
+        }
+        return nullptr;
+    }
+};
+
+// Wait until all senders have done something. Gives up after `seconds` without any progress, 0: never.
+static bool wait_for_all(int seconds)
+{
+    auto last = Clock::now();
+
+    for (int n = 0; n < count;) {
+        bool one_more = progress.try_acquire_for(std::chrono::milliseconds(100));
+
+        if (stop)
+            return false;
+        if (one_more) {
+            n++;
+            last = Clock::now();
+        } else if (seconds && Clock::now() - last > std::chrono::seconds(seconds)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool server_start(int port, int messages)
+{
+    auto socket = std::make_shared<transport::TServerSocket>("0.0.0.0", port);
+    auto server = new server::TThreadedServer( // runs until the program ends
+        std::make_shared<MessageProcessor>(std::make_shared<Handler>()), socket,
+        std::make_shared<transport::TFramedTransportFactory>(), std::make_shared<protocol::TBinaryProtocolFactory>());
+
+    count = messages;
+    GlobalOutput.setOutputFunction([](const char *) {}); // no message for each closed connection
+    socket->setTcpRecvBuffer(4 << 20);
+    socket->setAcceptBacklog(SOMAXCONN);
+    server->setServerEventHandler(std::make_shared<NewConnection>());
+    try { // only to report an error here, because serve() cannot
+        socket->listen();
+        socket->close();
+    } catch (const TException &e) {
+        fprintf(stderr, "%s\n", e.what());
+        return false;
+    }
+    std::thread([server] { server->serve(); }).detach();
+    return true;
+}
+
+bool server_wait(void)
+{
+    return wait_for_all(0);
+}
+
+long server_run(double *times, bool keep)
+{
+    {
+        Lock l(lock);
+
+        done.clear();
+        bytes = 0;
+        keep_open = keep;
+        start = Clock::now();
+    }
+    round_start.release(count);
+
+    bool ok = wait_for_all(5);
+
+    if (ok)
+        std::copy(done.begin(), done.end(), times);
+    else
+        fprintf(stderr, "Interrupted, or no data for 5 seconds\n");
+    round_end.release(count);
+    return ok ? bytes : 0;
+}
+
+double server_min_rtt(void)
+{
+    Lock l(lock);
+
+    return min_rtt;
+}

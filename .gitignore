@@ -65,10 +65,3 @@ vcpkg_installed/
 # test output & cache
 Testing/
 .cache/
-
-# Generated eBPF files
-*.skel.h
-ebpf-hello/hello
-xdp-jumbo/xdp_jumbo
-ack-scheduler/test/receiver
-ack-scheduler/test/sender

@@ -31,8 +31,8 @@ stop_senders # left over from an interrupted run
 trap stop_senders EXIT
 
 for node in "${NODES[@]}"; do
-    scp -q test/sender "$node:$REMOTE"
+    scp -q build/sender "$node:$REMOTE"
     ssh -f "$node" "exec $REMOTE $RECEIVER_IP $count >/dev/null 2>&1"
 done
 
-sudo ./test/receiver -n $((count * ${#NODES[@]})) "$@" "$IFACE"
+sudo ./build/receiver -n $((count * ${#NODES[@]})) "$@" "$IFACE"
