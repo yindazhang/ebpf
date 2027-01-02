@@ -20,7 +20,9 @@ using Lock = std::lock_guard<std::mutex>;
 // All threads of a round wait at `round_start` and `round_end`. Each of them takes one permit. A sender enters the next
 // round only after all have left this one, so nobody can take the permit of another.
 static std::counting_semaphore<> round_start{0}, round_end{0};
-static std::counting_semaphore<> progress{0}; // one permit for each ready sender, and for each message
+// Two separate ones: if a connection fails, its sender connects again and is ready, which is not a message
+static std::counting_semaphore<> ready_senders{0}; // one permit for each ready sender
+static std::counting_semaphore<> received{0};      // one permit for each message
 static std::counting_semaphore<> reported{0}; // one permit for each report
 
 // The current round. `lock` protects everything here.
@@ -38,7 +40,7 @@ static int reports;      // how many of them contain measurements
 struct Handler : MessageIf {
     void ready() override
     {
-        progress.release();
+        ready_senders.release();
         round_start.acquire();
     }
 
@@ -50,7 +52,7 @@ struct Handler : MessageIf {
             done.push_back(std::chrono::duration<double, std::micro>(Clock::now() - start).count());
             bytes += data.size();
         }
-        progress.release();
+        received.release();
         round_end.acquire(); // senders may connect again after the answer, which must not disturb the round
         return keep_open;
     }
@@ -68,6 +70,28 @@ struct Handler : MessageIf {
             }
         }
         reported.release();
+    }
+};
+
+// Thrift closes a connection after 100 MiB (maxMessageSize). This should limit each message, but Thrift starts to count
+// again only when a transport sends. A server has one transport to receive and another one to send, so the first counts
+// all messages of the connection together: 209 of 500 KB. So we start again after each message.
+struct IncomingTransport : transport::TFramedTransport {
+    using TFramedTransport::TFramedTransport;
+
+    uint32_t readEnd() override // the whole message has been read
+    {
+        uint32_t size = TFramedTransport::readEnd();
+
+        resetConsumedMessageSize();
+        return size;
+    }
+};
+
+struct IncomingTransportFactory : transport::TTransportFactory {
+    std::shared_ptr<transport::TTransport> getTransport(std::shared_ptr<transport::TTransport> socket) override
+    {
+        return std::make_shared<IncomingTransport>(socket);
     }
 };
 
@@ -115,7 +139,7 @@ bool server_start(int port, int messages)
     auto socket = std::make_shared<transport::TServerSocket>("0.0.0.0", port);
     auto server = new server::TThreadedServer( // runs until the program ends
         std::make_shared<MessageProcessor>(std::make_shared<Handler>()), socket,
-        std::make_shared<transport::TFramedTransportFactory>(), std::make_shared<protocol::TBinaryProtocolFactory>());
+        std::make_shared<IncomingTransportFactory>(), std::make_shared<protocol::TBinaryProtocolFactory>());
 
     count = messages;
     GlobalOutput.setOutputFunction([](const char *) {}); // no message for each closed connection
@@ -135,7 +159,7 @@ bool server_start(int port, int messages)
 
 bool server_wait(void)
 {
-    return wait_for_all(progress, 0);
+    return wait_for_all(ready_senders, 0);
 }
 
 long server_run(double *times, bool keep)
@@ -152,12 +176,12 @@ long server_run(double *times, bool keep)
     }
     round_start.release(count);
 
-    bool ok = wait_for_all(progress, 5);
+    bool ok = wait_for_all(received, 5);
 
     if (ok)
         std::copy(done.begin(), done.end(), times);
     else
-        fprintf(stderr, "Interrupted, or no data for 5 seconds\n");
+        fprintf(stderr, "Interrupted, or no message for 5 seconds: has a connection failed?\n");
     return ok ? bytes : 0;
 }
 

@@ -39,7 +39,9 @@ From node0, which must be able to log in to the other nodes with SSH:
     ./run.sh 20 -o                    # connections stay open
 
 `run.sh` builds everything, copies the sender to the nodes, and stops it at the end. It also turns on GRO, TSO and GSO on
-the network card of every node (`ethtool -K`), because the results depend on them. The test programs set `TCP_NODELAY`.
+the network card of every node (`ethtool -K`), because the results depend on them. The test programs set `TCP_NODELAY`. On AMD servers with a 100 Gb/s card, it also disables the
+IOMMU for node0's card until the next reboot, because the card drops packets otherwise, see [NOTES.md](NOTES.md). The first
+time, the link is down for a few seconds.
 To start the parts by hand instead:
 
     make -C test run-sender COUNT=20       # node1, node2, node3

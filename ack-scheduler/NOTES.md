@@ -1,6 +1,6 @@
 # Notes: progress, setup on other servers, TODO
 
-Last updated: 2026-12-30. How the schedulers work and how to read the output: [README.md](README.md).
+Last updated: 2027-01-01. How the schedulers work and how to read the output: [README.md](README.md).
 
 ## Status
 
@@ -21,7 +21,8 @@ Needs one receiver (node0) and at least one sender, connected by a fast network.
 1. **Push the latest code first.** A new server gets only what is on GitHub. Include new and
    renamed files: `git add -A ack-scheduler`.
 2. **Install, on every node:** run `commands/install.sh` (also installs Thrift, which only node0 needs). If the kernel is older than 7.0, the
-   script upgrades it and reboots. Then run it again. It needs Ubuntu 24.04 (package names).
+   script upgrades it and reboots. Then run it again. It needs Ubuntu 24.04 (package names). At the end, it also installs
+   the packages that the version in the repo lists, in case you ran an older one. `run.sh` checks that nothing is missing.
 3. **SSH from node0:** put node0's public key in `NODE0_PUBKEY` in `install.sh` before running it
    on the senders. Then log in once by hand (`ssh node1`) to accept each host key.
    `sudo` must not ask for a password, on all nodes: `run.sh` sets up their network cards.
@@ -72,7 +73,7 @@ that we keep, now just called Priority.
 
 ### With Thrift (now the default test)
 
-10 Gb/s servers, a new connection for each message, 2026-12-30. The scheduler reads the sizes from the packets.
+10 Gb/s servers, a new connection for each message, 2026-12-30. For 100 Gb/s, see below. The scheduler reads the sizes from the packets.
 Average completion time, and rounds with timeouts:
 
 | Messages at once | TCP, no eBPF | TCP, empty eBPF | Priority | Better than TCP |
@@ -128,27 +129,43 @@ new connections. CPU is for one sending node in a round.
 31-38 ms instead of 27. The reason is not its CPU time, not the window of HTTP/2, and not that threads share a process.
 gRPC can also mix the bytes of several messages in one connection. The scheduler cannot read its format now.
 
+### With Thrift, 100 Gb/s servers
+
+2027-01-01. 4 CloudLab nodes, AMD EPYC 7452 (64 CPUs), ConnectX-5 100 Gb/s, MTU 9000, kernel 7.0.0-56, cubic. 500 KB messages,
+alpha 1, IOMMU disabled for node0's card (see "What we learned"). 3 runs of 150 rounds for each row, with 60 messages also one of
+100, with 240 messages 3 runs of 20. Times are medians over all rounds, in ms. Each cell: TCP without eBPF / Priority.
+
+| Messages, connections | Average | Change | 99% of the messages | Gb/s | Rounds with timeouts |
+|---|---|---|---|---|---|
+| 3, new | 0.85 / 0.89 | +5% | 1.02 / 1.13 | 13.4 / 12.7 | 0 / 0 |
+| 3, open | 0.68 / 0.73 | +8% | 0.79 / 0.90 | 16.9 / 15.4 | 0 / 0 |
+| 24, new | 1.04 / 1.01 | -3% | 1.42 / 1.49 | 70.4 / 67.7 | 0 / 0 |
+| 24, open | 1.04 / **0.90** | -14% | 1.30 / 1.29 | 74.6 / 77.3 | 0 / 0 |
+| 60, new | 2.21 / **1.93** | -13% | 2.94 / 2.94 | 83.5 / 82.2 | 53 / **0** of 550 |
+| 60, open | 2.19 / **1.86** | -15% | 2.82 / 2.77 | 86.2 / 86.8 | 35 / **0** of 550 |
+| 240, new | 16.8 / **6.4** | -62% | 213 / 10.7 | 4.4 / 89.3 | 60 / **5** of 60 |
+| 240, open | 10.2 / **6.4** | -38% | 50 / 10.8 | 4.5 / 86.9 | 56 / **7** of 60 |
+
+| Messages, connections | CPU of node0 per round, ms | CPU of a sender, ms | GRO of node0 | TSO of the senders |
+|---|---|---|---|---|
+| 3, new | 1.2 / 1.4 | 0.5 / 0.6 | 5.5 / 4.5 | 6.2 / 4.9 |
+| 3, open | 1.0 / 1.0 | 0.6 / 0.4 | 6.5 / 5.8 | 7.0 / 6.7 |
+| 24, new | 14.9 / 15.2 | 1.6 / 1.6 | 4.0 / 4.0 | 5.6 / 5.0 |
+| 24, open | 6.1 / 7.1 | 1.1 / 0.8 | 4.9 / 5.0 | 6.6 / 6.2 |
+| 60, new | 42.8 / 41.6 | 4.6 / 3.9 | 2.9 / 3.7 | 5.1 / 4.7 |
+| 60, open | 30.8 / **22.2** | 3.4 / 1.6 | 2.3 / 4.9 | 5.5 / 6.2 |
+| 240, new | 289 / **169** | 37 / 28 | 1.7 / 3.1 | 2.7 / 4.3 |
+| 240, open | 284 / **153** | 21 / 11 | 1.7 / 3.4 | 2.3 / 5.1 |
+
+- TCP with empty eBPF queues is within about 3% of TCP without eBPF.
+- Medians hide rare timeouts. With them, the mean for 60 messages with new connections is 2.62 / 1.93 ms.
+- With 240 messages, TCP waits for a timeout in nearly every round. This is why it has only 4 Gb/s there.
+- Alpha 0.5, 1, 2 and 4 differ by less than 2% (60 messages, new and open connections, 100 rounds each).
+- Drops of node0's card: none for Priority with up to 60 messages. With 240 messages and new connections, 114 / 40 in a round.
+
 ### With our own sender
 
 The tests below used a simple sender without RPC (`sender.c`, in the git history), and messages of a fixed size.
-
-### 100 Gb/s servers
-
-4 CloudLab nodes, 64 CPUs, ConnectX-5 100 Gb/s, MTU 9000, kernel 7.0.0-56, cubic.
-500 KB messages, average completion time, one run of 50 rounds for each column pair. **These are from an older
-version,** before the current limiter. They must be repeated (see TODO).
-
-| | 60 messages | Gb/s | 24 messages | Gb/s |
-|---|---|---|---|---|
-| TCP, no eBPF | 2032 us (7 timeouts) | 89.9 | 950 us (13 timeouts) | 74.4 |
-| TCP, empty eBPF, one queue | 2148 us (1 timeout) | 87.6 | 1001 us | 77.9 |
-| TCP, empty eBPF, multi-queue | 1991 us (4 timeouts) | 91.0 | 932 us (3 timeouts) | 78.3 |
-| PAC | 2542 us | 76.6 | 1118 us | 72.2 |
-| Priority, one queue | 1860 us | 80.8 | 951 us | 71.7 |
-| **Priority, multi-queue** | **1745 us** | **83.2** | **862 us** | **74.5** |
-
-- 60 messages: multi-queue is about 13-14% better than TCP, in many runs.
-- 24 messages: about 8-10% better. With the old settings (burst 10 us) it was often only 0-3%.
 
 ### 10 Gb/s servers
 
@@ -281,12 +298,15 @@ Measured on the 10 Gb/s servers. It should hold on others too, but that is not t
   completion times did not change.
 - **One condition variable for 60 threads** made the test hang once with open connections, inside the C++ library. Now
   `server.cc` uses semaphores.
+- **Thrift ended open connections after 100 MiB,** 209 messages of 500 KB, also with plain TCP. So `-o` with more than about
+  200 rounds (all values of alpha together) stopped without a result or an error message. Its limit `maxMessageSize` should
+  count each message, but a server's incoming transport never starts again. `IncomingTransport` in `server.cc` does.
 - **Test replies during and after a message,** not only one-way messages. PAC once stalled only when node0
   replied after the sender had closed its side.
 
 ### On the 100 Gb/s servers
 
-All of this was measured with older versions, before the current limiter.
+Measured with older versions, before the current limiter, except for the IOMMU.
 
 Not repeated on the 10 Gb/s servers, where some of it is different: a single queue is no bottleneck there, PAC
 is as fast as TCP, and node0's card reported no drops.
@@ -314,7 +334,7 @@ is as fast as TCP, and node0's card reported no drops.
 - **Without the in-flight limit, check the drops.** In that older version, the average looked almost the same without
   it, but node0's card dropped 3.7 times as many packets, and 12% of rounds had a TCP timeout instead of 2%
   (60 messages, 720 rounds each). Lowering the rate limit to 95 did not fix that. The current limiter has no
-  in-flight limit either, but holds back worse messages more. So this must be tested again (see TODO).
+  in-flight limit either, but holds back worse messages more. Tested again with Thrift: see the results.
 - **How long an ACK waits for a better message** hardly mattered: four rules differed by about 1% (1708-1731 us with 60
   messages, 816-820 us with 24, 240 rounds each). Now an ACK of a worse message waits until no planned work is left.
 - **Compare small changes round by round:** separate runs differ by up to 10% because of packet loss,
@@ -387,6 +407,19 @@ is as fast as TCP, and node0's card reported no drops.
   write. But it does for several small writes in a row: 3 writes of 100 bytes and an answer take 55 us with it, and 41 ms
   without (Nagle's algorithm waits for a delayed ACK). Thrift sets it by default. We also set it ourselves.
 - **The rate limit costs about 4 Gb/s** but does not change the average. Kept on purpose.
+- **The IOMMU makes the card drop packets** (2027-01-01, AMD EPYC 7452, ConnectX-5, MTU 9000). It translates every address
+  that the card writes to. Sometimes this is too slow for 100 Gb/s, and the card's buffer of 262 KB overflows
+  (`rx_discards_phy`). Without it, 60 messages with new connections have no drops. node1 as the receiver, 320 rounds each:
+
+  | IOMMU | Drops, Priority | Rounds with a timeout, Priority / TCP | Average, Priority |
+  |---|---|---|---|
+  | On | 10071 | 71 / 45 | 1959-2081 us |
+  | Off | 0 | 0 / 29 | 1920-1932 us |
+  | On again | 9171 | 63 / 51 | 1963-2022 us |
+
+  So `run.sh` disables it for node0's card, only on AMD with 100 Gb/s. To enable it again: reboot. With the IOMMU, a smaller
+  receive ring (`ethtool -G IFACE rx 256`) gives 5 times fewer drops at MTU 9000, but many more at MTU 1500. With 240 messages
+  the card still drops packets without the IOMMU. The reason is not known yet.
 - **node0's card drops packets in bursts**, also with plain TCP. This causes 200 ms TCP timeouts,
   in random streaks. If a row shows many `timeouts`, repeat the run instead of trusting that row.
   Count drops with `ethtool -S IFACE | grep rx_discards_phy`.
@@ -405,19 +438,17 @@ Not tried: using fewer queues when the load is low. It could gain at most the 1-
       runs. Possible cause, no longer in the code: in the one-queue version, a held ACK that triggers
       nothing could be replaced by one that does, which confused the bookkeeping. Not proven: it did
       not happen in 460 test rounds. If the stall comes back: print the mode and round in that error message.
-- [ ] **Timeouts of Priority (100 Gb/s):** 5.8% of rounds with 24 messages, against 3.9% for TCP and
-      2.4% for the one-queue version (2200 rounds each). May be chance, because timeouts come in streaks.
-- [ ] **Throughput (100 Gb/s):** Priority reaches 84-86 Gb/s, TCP 90-93. The rate limit explains only a part.
-      The rest is lost at the end of a round (see above). Idea, not tested: when little data is left
-      overall, stop holding ACKs for better messages, so that the last ones run in parallel.
+- [x] **Timeouts of Priority (100 Gb/s):** none with up to 60 messages, since the IOMMU is disabled for node0's card.
+- [ ] **Drops with 240 messages (100 Gb/s):** node0's card still drops packets without the IOMMU, and Priority has timeouts in 12
+      of 120 rounds. Idea, not tested: the first 10 packets of all messages together are 16 MB, and no ACK can delay them.
+- [ ] **3 messages (100 Gb/s):** Priority is 5-8% slower than TCP. The reason is not known.
+- [x] **Throughput (100 Gb/s):** was 84-86 Gb/s, TCP 90-93. Now with 60 messages, Priority and TCP differ by less than 2 Gb/s.
 - [ ] **Other traffic on the link:** done for data that node0 sends (see the results). Still open: data that
       node0 receives from others. The rate limit assumes that the whole link is ours. Test
       it while another flow uses part of the link.
 - [x] **Different message sizes:** the size is read from the first bytes of each message (`thrift.bpf.h`).
 - [x] **Repeat on other servers**, all modes in one session: done on 10 Gb/s, see the results.
-- [ ] **Repeat on the 100 Gb/s servers:** much has changed since the results above. The current limiter has no
-      in-flight limit, so compare not only the average, but also the throughput, `timeouts` over many rounds, and
-      the drops of the card (`ethtool -S IFACE | grep rx_discards_phy`).
+- [x] **Repeat on the 100 Gb/s servers:** done with Thrift, see the results.
 - [x] **Open connections,** which real RPC systems use: our ACKs announce a smaller window, so every message starts with
       only 10 packets.
 - [ ] **Window on open connections:** growing 4 x as fast made the average 3% shorter with 60 messages. But it must not be used
@@ -430,7 +461,7 @@ Not tried: using fewer queues when the load is low. It could gain at most the 1-
 - [ ] **gRPC again,** now that open connections work. It needs its own `thrift.bpf.h`.
 - [ ] **More than 4096 open connections:** needs a larger ranking. Tested
       with at most 240.
-- [ ] **100 Gb/s:** the window and `thrift.bpf.h` were tested only at 10 Gb/s.
+- [x] **100 Gb/s:** the window and `thrift.bpf.h` work there too, see the results.
 
 ## Rules we agreed on
 

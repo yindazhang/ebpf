@@ -103,4 +103,9 @@ else
         git clone "https://github.com/yindazhang/$REPO_NAME.git"
     fi
 fi
+
+# This script may be older than the one in the repo that we have just pulled, for example if it was pasted. So install
+# the packages that the new one lists too. If nothing is missing, this does nothing.
+eval "$(sed -n '/^PACKAGES=(/,/^)/p' "$REPO_NAME/commands/install.sh")"
+sudo apt-get install -y "${PACKAGES[@]}"
 )
