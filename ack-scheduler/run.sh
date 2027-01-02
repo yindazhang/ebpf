@@ -30,6 +30,15 @@ make -s -C test
 stop_senders # left over from an interrupted run
 trap stop_senders EXIT
 
+# Let the kernel merge packets: GRO when they arrive, TSO and GSO when it sends them. This is usually the default, but
+# the results depend on it, and a reboot resets it.
+merge_packets="rx-gro on tx-tcp-segmentation on tx-generic-segmentation on"
+sudo ethtool -K "$IFACE" $merge_packets
+for node in "${NODES[@]}"; do
+    # The card of the sender is the one that leads to the receiver: "10.10.1.1 dev IFACE src ..."
+    ssh "$node" "sudo ethtool -K \$(ip route get $RECEIVER_IP | grep -oP 'dev \K\S+') $merge_packets"
+done
+
 for node in "${NODES[@]}"; do
     scp -q build/sender "$node:$REMOTE"
     ssh -f "$node" "exec $REMOTE $RECEIVER_IP $count >/dev/null 2>&1"

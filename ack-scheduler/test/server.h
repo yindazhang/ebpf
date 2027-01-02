@@ -3,6 +3,7 @@
 
 #include <signal.h>
 #include <stdbool.h>
+#include "counters.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -21,6 +22,10 @@ bool server_wait(void);
 // Returns how many bytes of messages have arrived, or 0 if it was interrupted, or if nothing arrives for 5 seconds.
 // `keep`: the connections stay open for the next round.
 long server_run(double *times, bool keep);
+
+// After server_run: answer the senders, and wait for their reports. `average`: what a sending node has measured, on
+// average. Returns false if a report is missing.
+bool server_finish_round(struct measurements *average);
 
 // The smallest RTT of all connections so far, in microseconds, as TCP measures it when a connection opens.
 // It includes queueing, so only the smallest one is that of the network itself.

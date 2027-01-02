@@ -10,57 +10,40 @@
 
 #include "packet.bpf.h"
 
-// How far we have followed a connection
-struct stream {
-    __u32 next;   // sequence number of the next byte that we have to read
-    __u32 length; // what we have read of the 4 bytes
-    __u32 read;   // how many of them
-    bool unknown; // this is not our format
-    __u32 scale;  // of the windows that we announce, see window_scale
-    __u32 start;  // the newest message: sequence number of its first byte
-    __u32 size;   // and its bytes, with the 4 bytes of the length. 0 if there was none yet
+// How far we have read the data of a connection
+struct thrift_reader {
+    __u32 next_seq;         // sequence number of the next byte that we have to read
+    __u32 length;           // what we have read of the 4 bytes
+    __u8 length_bytes_read; // how many of them
+    bool wrong_format;      // this is not Thrift
 };
 
-// The kernel removes those that were not used for the longest time, if there are too many
-struct {
-    __uint(type, BPF_MAP_TYPE_LRU_HASH);
-    __uint(max_entries, MAX_MSGS);
-    __type(key, __u64);
-    __type(value, struct stream);
-} streams SEC(".maps");
-
-// A connection opens
-static __always_inline void open_stream(struct segment *syn)
+// Find the next message that starts in this packet. More exactly: whose 4 bytes end in it. Sets `start_seq` to the
+// sequence number of its first byte, and `size` to its bytes, with these 4. Call it again for the message after it.
+// Returns false if there is none.
+static __always_inline bool find_next_message(struct thrift_reader *reader, struct __sk_buff *skb,
+                                              struct incoming_packet *packet, __u32 *start_seq, __u32 *size)
 {
-    struct stream s = {.next = syn->seq + 1};
-
-    bpf_map_update_elem(&streams, &syn->conn, &s, BPF_ANY);
-}
-
-// Find the next message that starts in this packet, and set `start` and `size`. More exactly: whose 4 bytes end in
-// it. Call it again for the one after it. Returns false if there is none.
-static __always_inline bool next_message(struct stream *s, struct __sk_buff *skb, struct segment *seg)
-{
-    for (int i = 0; i < 4 && !s->unknown; i++) {
-        __u32 position = s->next - seg->seq; // very large if `next` is before this packet
+    if (reader->wrong_format)
+        return false;
+    for (int i = reader->length_bytes_read; i < 4; i++) {
+        __u32 position = reader->next_seq - packet->data_seq; // very large if `next_seq` is before this packet
         __u8 byte;
 
-        if (position >= seg->len || bpf_skb_load_bytes(skb, seg->offset + position, &byte, 1))
-            return false;
-        s->length = s->length << 8 | byte;
-        s->next++;
-        if (++s->read < 4)
-            continue;
-
-        s->read = 0;
-        if ((__s32)s->length <= 0) {
-            s->unknown = true;
-            return false;
-        }
-        s->start = s->next - 4;
-        s->size = s->length + 4;
-        s->next += s->length;
-        return true;
+        if (position >= packet->data_len || !WORKED(bpf_skb_load_bytes(skb, packet->data_offset + position, &byte, 1)))
+            return false; // it does not start here, or the rest of the 4 bytes is in the next packet
+        reader->length = reader->length << 8 | byte;
+        reader->next_seq++;
+        reader->length_bytes_read = i + 1;
     }
-    return false;
+
+    reader->length_bytes_read = 0;
+    if ((__s32)reader->length <= 0) {
+        reader->wrong_format = true;
+        return false;
+    }
+    *start_seq = reader->next_seq - 4;
+    *size = reader->length + 4;
+    reader->next_seq += reader->length;
+    return true;
 }

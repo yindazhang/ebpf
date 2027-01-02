@@ -4,38 +4,46 @@
 
 #define SENDER bpf_htonl(0x0a0a0102)
 
-static void test_ack(void)
+static void test_outgoing(void)
 {
-    struct fake_packet p = {.skb.len = sizeof(struct headers)};
-    struct ack ack;
+    struct fake_packet p = {};
+    struct outgoing_packet out;
 
     p.headers.eth.h_proto = bpf_htons(ETH_P_IP);
     p.headers.ip.ihl = 5;
     p.headers.ip.protocol = IPPROTO_TCP;
     p.headers.ip.daddr = SENDER;
+    p.headers.ip.tot_len = bpf_htons(20 + 32);
     p.headers.tcp.source = bpf_htons(9000);
     p.headers.tcp.dest = bpf_htons(40000);
     p.headers.tcp.ack_seq = bpf_htonl(123456);
-    p.headers.tcp.doff = 5;
+    p.headers.tcp.window = bpf_htons(1000);
+    p.headers.tcp.doff = 8; // with a timestamp
 
-    CHECK(parse_ack(&p.skb, &ack) && ack.number == 123456 && !ack.end && !ack.data);
-    CHECK(ack.conn == connection(SENDER, bpf_htons(40000)));
-    p.skb.len++;
-    CHECK(parse_ack(&p.skb, &ack) && ack.data);
+    CHECK(parse_outgoing_packet(&p.context, &out) && out.ack_seq == 123456 && out.window == 1000);
+    CHECK(out.peer == make_peer_key(SENDER, bpf_htons(40000)) && !out.must_send_now);
+    p.headers.ip.tot_len = bpf_htons(20 + 32 + 1);
+    CHECK(parse_outgoing_packet(&p.context, &out) && out.must_send_now); // with data
+    p.headers.ip.tot_len = 0;
+    CHECK(parse_outgoing_packet(&p.context, &out) && out.must_send_now); // with more than 64 KB
+    p.headers.ip.tot_len = bpf_htons(20 + 32);
     p.headers.tcp.fin = 1;
-    CHECK(parse_ack(&p.skb, &ack) && ack.end);
+    CHECK(parse_outgoing_packet(&p.context, &out) && out.must_send_now);
+    p.headers.tcp.fin = 0;
+    p.headers.tcp.rst = 1;
+    CHECK(parse_outgoing_packet(&p.context, &out) && out.must_send_now);
     p.headers.tcp.source = bpf_htons(9001); // not our port
-    CHECK(!parse_ack(&p.skb, &ack));
+    CHECK(!parse_outgoing_packet(&p.context, &out));
     p.headers.tcp.source = bpf_htons(9000);
     p.headers.ip.protocol = IPPROTO_UDP;
-    CHECK(!parse_ack(&p.skb, &ack));
+    CHECK(!parse_outgoing_packet(&p.context, &out));
 }
 
-static void test_segment(void)
+static void test_incoming(void)
 {
     struct fake_segment p = {.skb.len = 70000};
     struct headers *h = (struct headers *)p.bytes;
-    struct segment seg;
+    struct incoming_packet incoming;
 
     h->eth.h_proto = bpf_htons(ETH_P_IP);
     h->ip.ihl = 5;
@@ -47,59 +55,23 @@ static void test_segment(void)
     h->tcp.seq = bpf_htonl(777);
     h->tcp.doff = 8; // with a timestamp
 
-    CHECK(parse_segment(&p.skb, &seg) && seg.seq == 777 && seg.len == 1000 && seg.offset == 14 + 20 + 32);
-    CHECK(seg.conn == connection(SENDER, bpf_htons(40000)) && !seg.syn && !seg.end); // the same as for the ACK
+    CHECK(parse_incoming_packet(&p.skb, &incoming) && incoming.data_seq == 777 && incoming.data_len == 1000 &&
+          incoming.data_offset == 14 + 20 + 32);
+    CHECK(incoming.peer == make_peer_key(SENDER, bpf_htons(40000)) && // the same as for a packet that we send
+          !incoming.opens_connection);
     h->ip.tot_len = 0; // merged, more than 64 KB
-    CHECK(parse_segment(&p.skb, &seg) && seg.len == 70000 - 66);
+    CHECK(parse_incoming_packet(&p.skb, &incoming) && incoming.data_len == 70000 - 66);
     h->ip.tot_len = bpf_htons(20 + 32);
+    CHECK(parse_incoming_packet(&p.skb, &incoming) && !incoming.data_len);
     h->tcp.syn = 1;
-    CHECK(parse_segment(&p.skb, &seg) && !seg.len && seg.syn);
-    h->tcp.rst = 1;
-    CHECK(parse_segment(&p.skb, &seg) && seg.end);
+    CHECK(parse_incoming_packet(&p.skb, &incoming) && incoming.opens_connection);
     h->tcp.dest = bpf_htons(9001);
-    CHECK(!parse_segment(&p.skb, &seg));
-}
-
-static void test_window(void)
-{
-    struct fake_segment p = {.skb.len = 1000};
-    struct headers *h = (struct headers *)p.bytes;
-    struct announced a;
-
-    h->eth.h_proto = bpf_htons(ETH_P_IP);
-    h->ip.ihl = 5;
-    h->ip.protocol = IPPROTO_TCP;
-    h->ip.daddr = SENDER;
-    h->tcp.source = bpf_htons(9000);
-    h->tcp.dest = bpf_htons(40000);
-    h->tcp.ack_seq = bpf_htonl(5000);
-    h->tcp.window = bpf_htons(1000);
-    h->tcp.doff = 10;
-    h->tcp.syn = 1;
-    CHECK(parse_announced(&p.skb, &a) && a.syn && a.number == 5000 && a.window == 1000 && a.options == 20);
-    CHECK(a.conn == connection(SENDER, bpf_htons(40000)));
-
-    // The options as Linux sends them: largest segment, SACK, timestamps, padding, scale
-    memcpy(h + 1, "\x02\x04\x05\xb4\x04\x02\x08\x0a\x01\x02\x03\x04\x05\x06\x07\x08\x01\x03\x03\x0a", 20);
-    CHECK(window_scale(&p.skb, &a) == 10);
-    memcpy(h + 1, "\x02\x04\x05\xb4\x00\x03\x03\x0a", 8); // it ends before the scale
-    CHECK(window_scale(&p.skb, &a) == 0);
-    memcpy(h + 1, "\x02\x00\x03\x03\x0a", 5); // not valid
-    CHECK(window_scale(&p.skb, &a) == 0);
-    a.options = 0; // these bytes are data, not options
-    memcpy(h + 1, "\x03\x03\x0a", 3);
-    CHECK(window_scale(&p.skb, &a) == 0);
-
-    set_window(&p.skb, &a, 15);
-    CHECK(parse_announced(&p.skb, &a) && a.window == 15 && a.number == 5000 && h->tcp.doff == 10);
-    h->tcp.source = bpf_htons(9001);
-    CHECK(!parse_announced(&p.skb, &a));
+    CHECK(!parse_incoming_packet(&p.skb, &incoming));
 }
 
 int main(void)
 {
     port = 9000;
-    test_ack();
-    test_segment();
-    test_window();
+    test_outgoing();
+    test_incoming();
 }

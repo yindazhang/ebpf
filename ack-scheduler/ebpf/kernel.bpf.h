@@ -21,15 +21,52 @@
 #include <linux/in.h>
 #include <linux/ip.h>
 #include <linux/tcp.h>
+#include <bpf/bpf_core_read.h>
 #include <bpf/bpf_endian.h>
 #include <bpf/bpf_helpers.h>
 #include <bpf/bpf_tracing.h>
 #include "config.bpf.h"
 
+// Has a call of a kernel function worked? Only for functions that return 0 or an error, such as bpf_map_pop_elem.
+#define WORKED(call) ((call) == 0)
+
+// Read a variable exactly once, because other CPUs may change it at the same time
+#define READ_ONCE(variable) (*(volatile typeof(variable) *)&(variable))
+
+#define AF_INET 2
+#define CLOCK_MONOTONIC 1 // the clock of bpf_ktime_get_ns
 #define NET_XMIT_SUCCESS 0
 #define NET_XMIT_DROP 1
 
-// The few kernel structures used here (fields are located at load time)
+// ---- The few kernel structures used here. Their fields are located at load time ----
+
+// What TCP knows about a connection
+struct tcp_options_received {
+    __u16 snd_wscale : 4, rcv_wscale : 4;
+    __u16 mss_clamp; // largest packet of the sender, without headers
+} __attribute__((preserve_access_index));
+
+struct tcp_sock {
+    __u32 rcv_nxt;        // sequence number of the next byte that it expects
+    __u64 bytes_received; // since the connection opened
+    struct tcp_options_received rx_opt;
+} __attribute__((preserve_access_index));
+
+// The same while the connection opens
+struct request_sock {
+    __u16 mss; // as mss_clamp
+} __attribute__((preserve_access_index));
+
+struct inet_request_sock {
+    struct request_sock req;
+    __u16 snd_wscale : 4, rcv_wscale : 4;
+} __attribute__((preserve_access_index));
+
+struct tcp_request_sock {
+    struct inet_request_sock req;
+    __u32 rcv_isn; // sequence number of the opening packet
+} __attribute__((preserve_access_index));
+
 struct sk_buff {
     unsigned int len;
 } __attribute__((preserve_access_index));

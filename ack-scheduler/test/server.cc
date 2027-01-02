@@ -21,6 +21,7 @@ using Lock = std::lock_guard<std::mutex>;
 // round only after all have left this one, so nobody can take the permit of another.
 static std::counting_semaphore<> round_start{0}, round_end{0};
 static std::counting_semaphore<> progress{0}; // one permit for each ready sender, and for each message
+static std::counting_semaphore<> reported{0}; // one permit for each report
 
 // The current round. `lock` protects everything here.
 static std::mutex lock;
@@ -30,6 +31,8 @@ static std::vector<double> done; // completion times
 static long bytes;
 static bool keep_open;
 static double min_rtt = 1e9;
+static measurements sum; // of the reports
+static int reports;      // how many of them contain measurements
 
 // Thrift calls these functions in the thread of each connection
 struct Handler : MessageIf {
@@ -51,6 +54,21 @@ struct Handler : MessageIf {
         round_end.acquire(); // senders may connect again after the answer, which must not disturb the round
         return keep_open;
     }
+
+    void report(double gro, double tso, double cpu) override
+    {
+        {
+            Lock l(lock);
+
+            if (gro > 0) { // this one has measured
+                sum.gro += gro;
+                sum.tso += tso;
+                sum.cpu += cpu;
+                reports++;
+            }
+        }
+        reported.release();
+    }
 };
 
 struct NewConnection : server::TServerEventHandler {
@@ -61,6 +79,7 @@ struct NewConnection : server::TServerEventHandler {
         tcp_info info = {};
         socklen_t size = sizeof(info);
 
+        socket->setNoDelay(true); // TCP_NODELAY: send our short answers at once
         if (!getsockopt(socket->getSocketFD(), IPPROTO_TCP, TCP_INFO, &info, &size) && info.tcpi_rtt) {
             Lock l(lock);
 
@@ -70,13 +89,14 @@ struct NewConnection : server::TServerEventHandler {
     }
 };
 
-// Wait until all senders have done something. Gives up after `seconds` without any progress, 0: never.
-static bool wait_for_all(int seconds)
+// Wait until all senders have done something: each one releases a permit of `done_by`. Gives up after `seconds` without
+// any progress, 0: never.
+static bool wait_for_all(std::counting_semaphore<> &done_by, int seconds)
 {
     auto last = Clock::now();
 
     for (int n = 0; n < count;) {
-        bool one_more = progress.try_acquire_for(std::chrono::milliseconds(100));
+        bool one_more = done_by.try_acquire_for(std::chrono::milliseconds(100));
 
         if (stop)
             return false;
@@ -115,7 +135,7 @@ bool server_start(int port, int messages)
 
 bool server_wait(void)
 {
-    return wait_for_all(0);
+    return wait_for_all(progress, 0);
 }
 
 long server_run(double *times, bool keep)
@@ -125,19 +145,34 @@ long server_run(double *times, bool keep)
 
         done.clear();
         bytes = 0;
+        sum = {};
+        reports = 0;
         keep_open = keep;
         start = Clock::now();
     }
     round_start.release(count);
 
-    bool ok = wait_for_all(5);
+    bool ok = wait_for_all(progress, 5);
 
     if (ok)
         std::copy(done.begin(), done.end(), times);
     else
         fprintf(stderr, "Interrupted, or no data for 5 seconds\n");
-    round_end.release(count);
     return ok ? bytes : 0;
+}
+
+bool server_finish_round(struct measurements *average)
+{
+    round_end.release(count);
+    if (!wait_for_all(reported, 5))
+        return false;
+
+    Lock l(lock);
+
+    if (!reports)
+        return false;
+    *average = {sum.gro / reports, sum.tso / reports, sum.cpu / reports};
+    return true;
 }
 
 double server_min_rtt(void)

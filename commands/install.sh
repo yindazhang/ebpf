@@ -33,8 +33,8 @@ PACKAGES=(
     libibverbs-dev ibverbs-providers ibverbs-utils perftest
     # Python
     python3-pip python3-pandas python3-matplotlib
-    # Utilities
-    git openssh-client wget
+    # Utilities. The tests set up the network card with ethtool
+    ethtool git openssh-client wget
 )
 
 sudo apt-get update

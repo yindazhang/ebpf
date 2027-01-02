@@ -8,28 +8,20 @@
 static __u8 data[400000];
 static __u32 total, starts[MESSAGES], sizes[MESSAGES];
 
-static struct stream *new_stream(void)
-{
-    struct segment syn = {.conn = 7, .seq = BEGIN - 1, .syn = true};
-    __u64 conn = 7;
-
-    open_stream(&syn);
-    return bpf_map_lookup_elem(&streams, &conn);
-}
-
 // A packet with these bytes of the data arrives
 static struct fake_segment packet;
 
-static struct segment arrive(__u32 from, __u32 len)
+static struct incoming_packet packet_arrives(__u32 from, __u32 len)
 {
     memcpy(packet.bytes + 66, data + from, len);
-    return (struct segment){.conn = 7, .seq = BEGIN + from, .len = len, .offset = 66};
+    return (struct incoming_packet){.peer = 7, .data_seq = BEGIN + from, .data_len = len, .data_offset = 66};
 }
 
 // All messages must be found, in whatever way the data is divided into packets
 static void test_packets(int largest)
 {
-    struct stream *s = new_stream();
+    struct thrift_reader reader = {.next_seq = BEGIN};
+    __u32 start, size;
     int found = 0;
 
     for (__u32 at = 0, len; at < total; at += len) {
@@ -37,38 +29,40 @@ static void test_packets(int largest)
         if (len > total - at)
             len = total - at;
 
-        struct segment seg = arrive(at, len);
+        struct incoming_packet incoming = packet_arrives(at, len);
 
-        while (next_message(s, &packet.skb, &seg)) {
-            CHECK(s->start == BEGIN + starts[found] && s->size == sizes[found]);
+        while (find_next_message(&reader, &packet.skb, &incoming, &start, &size)) {
+            CHECK(start == BEGIN + starts[found] && size == sizes[found]);
             found++;
         }
         if (rand() % 4 == 0) // the same packet arrives again
-            CHECK(!next_message(s, &packet.skb, &seg));
+            CHECK(!find_next_message(&reader, &packet.skb, &incoming, &start, &size));
     }
     CHECK(found == MESSAGES);
 }
 
 static void test_loss(void)
 {
-    struct stream *s = new_stream();
-    struct segment seg = arrive(1000, 1000);
+    struct thrift_reader reader = {.next_seq = BEGIN};
+    __u32 start, size;
+    struct incoming_packet incoming = packet_arrives(1000, 1000);
 
-    CHECK(!next_message(s, &packet.skb, &seg)); // the packet before it is missing: wait
-    seg = arrive(0, 1000);
-    CHECK(next_message(s, &packet.skb, &seg) && s->start == BEGIN);
+    CHECK(!find_next_message(&reader, &packet.skb, &incoming, &start, &size)); // the packet before it is missing: wait
+    incoming = packet_arrives(0, 1000);
+    CHECK(find_next_message(&reader, &packet.skb, &incoming, &start, &size) && start == BEGIN);
 }
 
 static void test_other_format(void)
 {
-    struct stream *s = new_stream();
-    struct segment seg;
+    struct thrift_reader reader = {.next_seq = BEGIN};
+    __u32 start, size;
+    struct incoming_packet incoming;
 
     memcpy(data, "\x80\x01\x00\x01", 4); // Thrift without frames
-    seg = arrive(0, 1000);
-    CHECK(!next_message(s, &packet.skb, &seg) && s->unknown);
-    seg = arrive(1000, 1000);
-    CHECK(!next_message(s, &packet.skb, &seg));
+    incoming = packet_arrives(0, 1000);
+    CHECK(!find_next_message(&reader, &packet.skb, &incoming, &start, &size) && reader.wrong_format);
+    incoming = packet_arrives(1000, 1000);
+    CHECK(!find_next_message(&reader, &packet.skb, &incoming, &start, &size));
 }
 
 int main(void)

@@ -10,7 +10,7 @@ Working, and compared by one `./run.sh`:
 |---|---|---|---|---|
 | TCP, no eBPF | - | Linux default, one per CPU | all | - |
 | TCP, empty eBPF | `ack_mq_empty` | one per CPU | all | - |
-| Priority | `ack_mq_prio` | one per CPU | newest of each message | fewest bytes left, approximate |
+| Priority | `ack_mq_prio` | one per CPU | newest of each message | least left, approximate |
 
 The code has one file for each job, see "Code" in the README.
 
@@ -24,7 +24,7 @@ Needs one receiver (node0) and at least one sender, connected by a fast network.
    script upgrades it and reboots. Then run it again. It needs Ubuntu 24.04 (package names).
 3. **SSH from node0:** put node0's public key in `NODE0_PUBKEY` in `install.sh` before running it
    on the senders. Then log in once by hand (`ssh node1`) to accept each host key.
-   `sudo` on node0 must not ask for a password.
+   `sudo` must not ask for a password, on all nodes: `run.sh` sets up their network cards.
 4. **Check the settings that depend on the machine.** The first two must be right. The others are
    detected, or have a default that worked at 10 and 100 Gb/s:
 
@@ -35,7 +35,6 @@ Needs one receiver (node0) and at least one sender, connected by a fast network.
    | Same, to run by hand | `RECEIVER` in `test/Makefile` | same | |
    | Network card | `IFACE=... ./run.sh` | the card with that address | `ip -br addr` on node0 |
    | Rate limit | option `-g` | link speed | read from the interface |
-   | MTU | option `-m` | MTU of the card | read from the interface |
    | Minimum RTT | option `-t` | measured in every run | to fix it: the smallest value printed in several runs of 50 rounds |
    | Alpha | option `-a` | 1, good at 10 and at 100 Gb/s | try several, such as `-a 0.5,1,2` |
 
@@ -51,7 +50,7 @@ Needs one receiver (node0) and at least one sender, connected by a fast network.
        ./run.sh 20 -r 50    # 60 messages at once with 3 senders
        ./run.sh 8 -r 50     # 24 messages at once
 
-Limits: the table has places for 4096 messages (`MAX_MSGS`). A message that finds no place is sent without scheduling. At most 128 hardware queues (`MAX_QUEUES`). `receiver.c` has no limit of its own.
+Limits: at most 4096 open connections (`MAX_CONNECTIONS`). More are reported as an error. At most 128 hardware queues (`MAX_QUEUES`). `receiver.c` has no limit of its own.
 The sender is built on node0 and copied, so all nodes need the same CPU type and Ubuntu version. It contains Thrift.
 
 After a run the card must have its default queues again. If not, for example after `kill -9`:
@@ -108,6 +107,22 @@ GRO and CPU time of node0, 60 messages of 500 KB, 100 rounds (packets sent: anot
 | Priority | 4.5 / 9.2 | **92** / 132 ms | 3193 / 1374 |
 
 Priority needs less CPU than TCP with new connections, and about the same with open ones. All are 20-30% of the 16 CPUs.
+
+The senders (10 Gb/s, MTU 1500, 500 KB messages), new / open connections, 3 runs of 50 rounds. 240 messages: 15 rounds,
+new connections. CPU is for one sending node in a round.
+
+| | GRO of ACKs | TSO, 60 messages | CPU, 60 messages | TSO, 240 | CPU, 240 |
+|---|---|---|---|---|---|
+| TCP, no eBPF | 1.0 / 1.0 | 7.4 / 10.2 | 22-23 / 9-11 ms | 3.6 | 105 ms |
+| Priority | 1.0 / 1.0 | 15.5 / 20.3 | **16-17** / 8-10 ms | 15.3 | **63 ms** |
+
+- The senders need about 25% less CPU with Priority and new connections, and the same with open ones. This is 2-5% of
+  their 16 CPUs. An idle sender needs 2 ms per second.
+- Linux does not merge pure ACKs, so GRO does nothing at the senders.
+- With Priority, a sender hands about twice as many packets to its card at once. The probable reason: an ACK that we hold
+  includes the ones before it, so it allows more data at once when it goes.
+- The sender must not look up its network card for every connection: that raised the measured minimum RTT from 50 to
+  150 us, and so also t.
 
 **gRPC** (C++), also with that version, gained only 0-4%, with new connections too. It did not fill the link: a round took
 31-38 ms instead of 27. The reason is not its CPU time, not the window of HTTP/2, and not that threads share a process.
@@ -219,7 +234,7 @@ Measured on the 10 Gb/s servers. It should hold on others too, but that is not t
 - **Never hold packets that carry data.** Before, Priority treated data sent on port 9000 as an ACK, and dropped
   it when a newer ACK came. With 20 KB replies, node0 had to resend thousands of packets. Now almost none.
   The same holds for FIN and RST. A packet with data also carries an ACK, so it replaces a held ACK of its message.
-- **The longest hold time depends on the link speed** (`max_hold`): 10 ms at 100 Gb/s, 50 ms at 10 Gb/s. With 10 ms
+- **The longest hold time depends on the link speed** (`choose_next_held_ack`): 10 ms at 100 Gb/s, 50 ms at 10 Gb/s. With 10 ms
   at 10 Gb/s, 240 messages were no better than TCP, because most ACKs were released without priority.
 
   | 10 Gb/s, average time | 240 messages |
@@ -240,12 +255,21 @@ Measured on the 10 Gb/s servers. It should hold on others too, but that is not t
 - **One queue for all CPUs cost little at 10 Gb/s:** CPUs waited for its lock about 0.6 ms per round, of 88-89 ms of CPU
   time. 43% of the ACKs were sent by another CPU than the one that created them.
 - **Tracing changes the results.** With `strace` on the receiver, Priority took 15.4-16.1 ms instead of 14.0-14.2 ms.
-- **Having a place and competing are two things.** Before, a message counted as active until it lost its place. If its
+- **Having a place and being in the global ranking are two things.** Before, a message counted as active until it lost its place. If its
   sender died early, it held back all others for at least 100 ms, and for as long as node0 sent nothing. Now it stops
-  competing when its data is late and no ACK of it waits: after 0.26 ms, on a virtual link. A place is only memory, so it
-  is taken over when another message needs it, if no data has arrived for 100 ms (`STALE_NS`).
-- **One value must decide who owns a place in the table.** Two versions changed the number and the connection in two
-  steps, and CPUs could get in between. `make -C test check-messages` found it within seconds. Tests on the network did not.
+  competing when its data is late and no ACK of it waits: after 0.26 ms, on a virtual link. A place is only
+  memory: a connection keeps it until it closes.
+- **The first data often arrives before the connection is open for Linux** (99% of new connections): the kernel passes
+  several packets to our program before TCP has processed the first of them. So the event "connection opened" is too
+  late. We ask the socket when the first data arrives. Its closing is an event, also if the sending program dies.
+- **Tracing programs can miss events.** The kernel skips one that is already running on the same CPU, for example when an
+  interrupt closes another connection. With `tp_btf/inet_sock_set_state`, 24-35 of about 60000 new connections found an
+  old one with the same port in the table. A `sockops` program is not skipped: 0 of 56820.
+- **The first 10 packets depend on the sender.** Measured on the wire, with a packet size (MSS) of 1460, 1000 and 500 in the
+  opening packet: 14480, 9880 and 4880 bytes arrive before our first ACK can have an effect, which is 10 x (MSS - 12).
+  So every connection has its own `estimated_initial_window`. Before, all used the value of the card's MTU.
+- **Linux does not report the end of a connection that never opened completely.** It can have sent data already, if too
+  many connections were waiting for `accept()`. We forget it when the same port opens again.
 - **Open connections behave differently.** Their window is not the one of a new connection, and it differs between
   connections (11-89 packets at 10 Gb/s). Assuming slow start up to 200 KB made them slower than TCP (32 against 22 ms).
   Now an ACK of a later message counts as many bytes as it newly acknowledges.
@@ -285,7 +309,7 @@ is as fast as TCP, and node0's card reported no drops.
   a larger limit, because new room is used only at the next refill. No faster, no simpler.
 - **Either limit is enough to hold ACKs.** Without both parts of the limiter, Priority is no better
   than TCP.
-- **What the multi-queue version needs to share.** Without the count of messages that still need ACKs (now the competition,
+- **What the multi-queue version needs to share.** Without the count of messages that still need ACKs (now the global ranking,
   `active`), about half of the gain was lost. `leader` (the best message, which ignored the threshold) was not needed.
 - **Without the in-flight limit, check the drops.** In that older version, the average looked almost the same without
   it, but node0's card dropped 3.7 times as many packets, and 12% of rounds had a TCP timeout instead of 2%
@@ -304,8 +328,64 @@ is as fast as TCP, and node0's card reported no drops.
   into one with empty queues, 4 with the threshold only, 4.8 with the rate limit. At most 7 are
   possible. With 24 messages it is 4.8 against 5.3. PAC also merges 4.6 but is slower than TCP, so
   merging alone does not make messages finish sooner.
-- **GRO must be on** (`ethtool -k IFACE | grep generic-receive-offload`). Without it node0 sends 3
+- **GRO must be on.** `run.sh` turns it on, with TSO and GSO, on all nodes. Without it node0 sends 3
   times as many ACKs and every mode is slower: TCP 2394 us, Priority multi-queue 2556 us, PAC 17194 us.
+- **The connection remembers the window that we have written into the newest ACK** (`receive_window`). Before, we
+  calculated it again to plan the link, which was wrong if the window of TCP was smaller than ours. In our test that never
+  happened in 1 million ACKs, because the server asks for a receive buffer of 4 MB. So the results are the same.
+- **How large should our window be?** Average completion time in ms, 2 runs each. "By priority": 4 x as fast for the best
+  message, and 2 packets for all others.
+
+  | | Now: + received | At most + 50 KB | + 4 x received | By priority |
+  |---|---|---|---|---|
+  | 60, new | **15.0** | 16.5 | 16.5 | 16.7 |
+  | 60, open | 15.6 | 18.3 | **15.2** | 15.3 |
+  | 240, open | 55.8 | 58.8 | 56.8 | **55.5** |
+
+  A faster window helps a little on open connections. On new ones, the congestion window of the sender is smaller than
+  ours. Then we plan more data than it sends, and the link is only filled to 8.0 instead of 9.0 Gb/s.
+- **All ACKs of known connections take the same way.** Before, `mq_enqueue` put an ACK that could go now into `mq_queue`,
+  next to the packets of other programs. Now it goes to `held_acks` too, and only `mq_dequeue` decides. Same results, and
+  less code. Packets with our data stay in `mq_queue`: a newer ACK would replace them, and the data would be lost.
+- **A held ACK can overtake a packet with data and an older ACK number.** TCP then ignores only the old number, not the
+  data. Tested with the real kernel, also with a timestamp that is 2 s older.
+- **Held ACKs must go before other packets.** With the opposite order in `mq_dequeue`, and 9.4 Gb/s of bulk data from node0,
+  ACKs waited up to 11 s, and the test only continued when the bulk data had ended: `mq_queue` was never empty. The bulk
+  data has the same speed with both orders.
+- **A timer in each connection (`bpf_timer`) finds late data.** Before, every queue had a list of the data that should
+  arrive, with an entry for each released ACK. Starting a timer for each released ACK costs no measurable CPU time. The
+  results are the same, with 13 MB less memory.
+- **One held ACK for each connection, not for each connection in each queue.** Before, an older ACK could wait in another
+  queue, and was sent later, although it was useless. Now a newer one replaces it there, without a lock. Priority, old and
+  new version in turn, 2 runs each, time of the last message / average in ms:
+
+  | | Before | Now | TSO before / now |
+  |---|---|---|---|
+  | 60 messages, new | 27.8 / 15.2 | **26.6** / 15.1 | 15.7 / 19.2 |
+  | 60, open | 27.2-27.9 / 15.8 | **26.7** / 15.6 | 21 / 29 |
+  | 24, new | 11.0 / 6.6 | 10.9 / 6.6 | 19.6 / 20.3 |
+  | 240, new | 108.7 / 58.4 | **105.1** / 56.9 | 15.5 / 18.4 |
+  | 240, open | 120.1 / 61.5 | **103.6** / 55.9 | 14.4 / 28.1 |
+
+  The held ACKs need 0.2 MB instead of 25 MB.
+- **Most messages have ACKs in more than one queue.** 60 messages of 500 KB, 100 rounds, new / open connections: 90 / 94% of
+  the messages. 17 / 22% of the ACKs are in another queue than the one before. When a queue starts to hold an ACK, another
+  queue holds one of the same message in 37 / 33% of the cases. So all queues must share one slot for each connection.
+- **The unit of the rankings makes almost no difference.** Average completion time in us with a unit of 1, 4 and 16 packets
+  and 64 KB, 60 messages, 2 runs each. Mixed: 30 KB to 1 MB. GRO and TSO did not change either.
+
+  | | 1448 | 5792 | 23168 | 65536 |
+  |---|---|---|---|---|
+  | 500 KB, new | 15136-15222 | 15174-15238 | 15211-15281 | 15176-15266 |
+  | 500 KB, open | 16071-16235 | 16134-16331 | 15990-16053 | 15997-16280 |
+  | 100 KB, new | 3630-3638 | 3610-3631 | 3635-3649 | 3631-3649 |
+  | Mixed, new | 4122-4158 | 4116-4125 | 4111-4112 | 4065-4081 |
+  | Mixed, open | 4364-4371 | 4383-4392 | 4373-4380 | 4345-4353 |
+
+  So we use 4 packets, which is easy to explain: the same unit for all connections.
+- **`TCP_NODELAY` makes no difference for our messages,** of 5 KB or 500 KB, on new or open connections: each one is a single
+  write. But it does for several small writes in a row: 3 writes of 100 bytes and an answer take 55 us with it, and 41 ms
+  without (Nagle's algorithm waits for a delayed ACK). Thrift sets it by default. We also set it ourselves.
 - **The rate limit costs about 4 Gb/s** but does not change the average. Kept on purpose.
 - **node0's card drops packets in bursts**, also with plain TCP. This causes 200 ms TCP timeouts,
   in random streaks. If a row shows many `timeouts`, repeat the run instead of trusting that row.
@@ -340,9 +420,16 @@ Not tried: using fewer queues when the load is low. It could gain at most the 1-
       the drops of the card (`ethtool -S IFACE | grep rx_discards_phy`).
 - [x] **Open connections,** which real RPC systems use: our ACKs announce a smaller window, so every message starts with
       only 10 packets.
-- [ ] **Throughput:** since we set the window, a round takes 0-6% longer than with TCP. With 240 messages, open connections
-      take about 14% longer than new ones (120 against 106 ms). Data sometimes arrives later than planned. Not known why.
+- [ ] **Window on open connections:** growing 4 x as fast made the average 3% shorter with 60 messages. But it must not be used
+      on new connections, see the results.
+- [ ] **Initial window:** we guess that a sender starts with 10 packets, the default of Linux (`initialize_connection` in
+      `connection.bpf.h`). Adjust it for each sender, for example by measuring how much arrives before our first ACK can
+      have an effect. Also, we only know the packet size of the sender: if ours is smaller, the value is too large.
+- [x] **Throughput:** a round took 0-6% longer than with TCP, and with 240 messages on open connections 14% longer. Solved
+      with one held ACK for each connection, see the results.
 - [ ] **gRPC again,** now that open connections work. It needs its own `thrift.bpf.h`.
+- [ ] **More than 4096 open connections:** needs a larger ranking. Tested
+      with at most 240.
 - [ ] **100 Gb/s:** the window and `thrift.bpf.h` were tested only at 10 Gb/s.
 
 ## Rules we agreed on
@@ -351,5 +438,5 @@ Not tried: using fewer queues when the load is low. It could gain at most the 1-
 - Always include both baselines: TCP without eBPF, and TCP with an empty eBPF queue.
 - Keep the initial congestion window at 10, and keep the ACK rate limit.
 - Keep the code simple: `<linux/bpf.h>` and a few local structs, no `vmlinux.h`.
-- Each file has one job, does not know the others, and has its own test (`make -C test check`). Only `ack_sched.bpf.c`
-  connects them. Nothing that is not used. Generated files go to `build/`.
+- Each file has one job, and its own test (`make -C test check`). `connection.bpf.h` is about arriving data,
+  `ack_sched.bpf.c` about ACKs, and the others do not know them. Nothing that is not used. Generated files go to `build/`.

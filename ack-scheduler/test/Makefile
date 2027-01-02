@@ -5,16 +5,16 @@ IFACE ?= $(shell ip -o -4 addr show | awk -v ip=$(RECEIVER) '{ sub("/.*", "", $$
 all: ../build/sender ../build/receiver
 
 # The sender contains Thrift (libthrift.a), so that the other nodes need nothing
-../build/sender: sender.cc ../build/gen/Message.o
-	$(CXX) -O2 -Wall -pthread $^ -o $@ -l:libthrift.a
+../build/sender: sender.cc ../build/gen/Message.o counters.h
+	$(CXX) -O2 -Wall -pthread $(filter-out %.h,$^) -o $@ -l:libthrift.a
 
 ../build/receiver: ../build/receiver.o ../build/server.o ../build/gen/Message.o
 	$(CXX) -pthread $^ -o $@ -lbpf -lthrift
 
-../build/receiver.o: receiver.c server.h ../ebpf/ack_sched.h ../build/ack_sched.skel.h
+../build/receiver.o: receiver.c server.h counters.h ../ebpf/ack_sched.h ../build/ack_sched.skel.h
 	$(CC) -O2 -Wall -c $< -o $@
 
-../build/server.o: server.cc server.h ../build/gen/Message.o
+../build/server.o: server.cc server.h counters.h ../build/gen/Message.o
 	$(CXX) -std=c++20 -O2 -Wall -c $< -o $@
 
 # Thrift generates the code of the service

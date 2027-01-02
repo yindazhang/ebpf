@@ -22,18 +22,17 @@
 struct mode {
     const char *name;
     const char *qdisc; // NULL for the interface's default queues
-    double alpha;      // t = alpha x minimum RTT, 0 if the mode has no limiter. ACKs may book the link t ahead
+    double alpha;      // t = alpha x minimum RTT, 0 if the mode has no limiter. ACKs may reserve the link t ahead
     double burst_us;   // t
     double first[MAX_ROUNDS], last[MAX_ROUNDS], average[MAX_ROUNDS];
-    double merged[MAX_ROUNDS]; // packets that GRO merged into one, on average
-    double cpu;                // CPU time of all rounds together, in ms
+    double gro[MAX_ROUNDS], sender_gro[MAX_ROUNDS], sender_tso[MAX_ROUNDS]; // see counters.h
+    double cpu, sender_cpu; // of all rounds together, in ms
 };
 
 // What the user has chosen
 struct options {
     const char *interface;
     int count, rounds; // messages per round, and rounds for each mode
-    int mtu;
     int rate; // Gb/s
     double alphas[MAX_VALUES];
     int n_alphas;
@@ -58,49 +57,14 @@ static int compare(const void *a, const void *b)
 }
 
 // The median over all rounds: a rare 200 ms TCP timeout does not distort it
-static double median(double *values, int n)
+static double calculate_median(double *values, int n)
 {
     qsort(values, n, sizeof(*values), compare);
     return n % 2 ? values[n / 2] : (values[n / 2 - 1] + values[n / 2]) / 2;
 }
 
-// What Linux has counted so far
-struct counters {
-    unsigned long long arrived, merged; // packets received: by the interface, and by IP after GRO has merged them
-    double cpu;                         // time that all CPUs were busy, in ms: programs, kernel and interrupts
-};
-
-static struct counters read_counters(const char *interface)
-{
-    unsigned long long user = 0, nice = 0, system = 0, irq = 0, softirq = 0;
-    struct counters p = {};
-    char path[128];
-    FILE *f;
-
-    snprintf(path, sizeof(path), "/sys/class/net/%s/statistics/rx_packets", interface);
-    f = fopen(path, "r");
-    if (f) {
-        if (fscanf(f, "%llu", &p.arrived) != 1)
-            p.arrived = 0;
-        fclose(f);
-    }
-    f = fopen("/proc/net/snmp", "r"); // one line of names, then "Ip: Forwarding DefaultTTL InReceives"
-    if (f) {
-        if (fscanf(f, "%*[^\n] Ip: %*u %*u %llu", &p.merged) != 1)
-            p.merged = 0;
-        fclose(f);
-    }
-    f = fopen("/proc/stat", "r"); // "cpu user nice system idle iowait irq softirq", for all CPUs together
-    if (f) {
-        if (fscanf(f, "cpu %llu %llu %llu %*u %*u %llu %llu", &user, &nice, &system, &irq, &softirq) == 5)
-            p.cpu = (user + nice + system + irq + softirq) * 1000.0 / sysconf(_SC_CLK_TCK);
-        fclose(f);
-    }
-    return p;
-}
-
 // Read a number that Linux reports about the interface, such as "speed" or "mtu". 0 if unknown.
-static int interface_value(const char *interface, const char *name)
+static int read_interface_value(const char *interface, const char *name)
 {
     char path[128];
     int value = 0;
@@ -125,20 +89,26 @@ struct test {
     long bytes;         // of all its messages
 };
 
-// Receive one message from each sender. `keep`: the connections stay open for the next round. Sets `merged`: how
-// many packets GRO merged into one, and `cpu`: how long all CPUs were busy, in ms.
-static bool run_round(struct test *t, bool keep, double *merged, double *cpu)
+// Receive one message from each sender. `keep`: the connections stay open for the next round. Sets what our node has
+// measured, and the average of the sending nodes.
+static bool run_round(struct test *t, bool keep, struct measurements *own, struct measurements *senders)
 {
+    const char *interface = t->options.interface;
     struct counters before, after;
 
     if (!server_wait())
         return false;
-    before = read_counters(t->options.interface);
+    before = read_counters(interface);
     t->bytes = server_run(t->times, keep);
-    after = read_counters(t->options.interface);
-    if (after.merged > before.merged)
-        *merged = (double)(after.arrived - before.arrived) / (after.merged - before.merged);
-    *cpu = after.cpu - before.cpu;
+    after = read_counters(interface);
+    *own = calculate_measurements(&before, &after);
+    if (!t->bytes || !server_finish_round(senders))
+        return false;
+    if (t->skel->bss->connections_over_limit) { // it must never happen
+        fprintf(stderr, "Error: more than %u open connections. Increase MAX_CONNECTIONS in config.bpf.h\n",
+                bpf_map__max_entries(t->skel->maps.connections));
+        return false;
+    }
     return t->bytes;
 }
 
@@ -151,19 +121,22 @@ static bool run_rounds(struct test *t, struct mode *group, struct mode *end)
     // Rounds below 0 are for warming up. They also let the queues see new connections.
     for (int r = -5; r < t->options.rounds; r++) {
         for (struct mode *m = group; m < end; m++) {
-            double merged = 0, cpu = 0;
+            struct measurements own, senders;
 
             sched_set_limits(t->skel, t->rtt, m->burst_us);
             // The scheduler knows only connections that open after it was attached. So those of the mode before
             // are used only for the first round.
-            if (stop || !run_round(t, t->options.open && r > -5, &merged, &cpu))
+            if (stop || !run_round(t, t->options.open && r > -5, &own, &senders))
                 return false;
             if (r < 0)
                 continue;
             m->first[r] = t->times[0];
             m->last[r] = t->times[count - 1];
-            m->merged[r] = merged;
-            m->cpu += cpu;
+            m->gro[r] = own.gro;
+            m->cpu += own.cpu;
+            m->sender_gro[r] = senders.gro;
+            m->sender_tso[r] = senders.tso;
+            m->sender_cpu += senders.cpu;
             for (int i = 0; i < count; i++)
                 m->average[r] += t->times[i] / count;
         }
@@ -172,7 +145,7 @@ static bool run_rounds(struct test *t, struct mode *group, struct mode *end)
 }
 
 // The end of the group that starts with this mode: modes that differ only in alpha
-static struct mode *group_end(struct mode *group)
+static struct mode *get_group_end(struct mode *group)
 {
     struct mode *m = group + 1;
 
@@ -198,8 +171,8 @@ static bool run_modes(struct test *t)
     const char *interface = t->options.interface;
 
     for (struct mode *group = modes, *end; group < &modes[n_modes]; group = end) {
-        end = group_end(group);
-        if (group->qdisc && sched_attach(t->skel, interface, group->qdisc)) {
+        end = get_group_end(group);
+        if (group->qdisc && !sched_attach(t->skel, interface, group->qdisc)) {
             fprintf(stderr, "Could not attach %s to %s\n", group->qdisc, interface);
             return false;
         }
@@ -219,7 +192,7 @@ static bool run_modes(struct test *t)
 static void print_mode(struct mode *m, const struct test *t)
 {
     const struct options *o = &t->options;
-    double end = median(m->last, o->rounds);
+    double end = calculate_median(m->last, o->rounds);
     int timeouts = 0;
 
     for (int r = 0; r < o->rounds; r++)
@@ -230,9 +203,10 @@ static void print_mode(struct mode *m, const struct test *t)
         printf("%5g %5.0f ", m->alpha, m->burst_us);
     else
         printf("%5s %5s ", "-", "-");
-    printf("%7.0f %7.0f %7.0f %6.1f %5.1f %5.0f %8d\n", median(m->first, o->rounds), end,
-           median(m->average, o->rounds), 8e-3 * t->bytes / end, median(m->merged, o->rounds), m->cpu / o->rounds,
-           timeouts);
+    printf("%7.0f %7.0f %7.0f %6.1f %5.1f %5.0f %8d %7.1f %5.1f %5.0f\n", calculate_median(m->first, o->rounds), end,
+           calculate_median(m->average, o->rounds), 8e-3 * t->bytes / end, calculate_median(m->gro, o->rounds),
+           m->cpu / o->rounds, timeouts, calculate_median(m->sender_gro, o->rounds),
+           calculate_median(m->sender_tso, o->rounds), m->sender_cpu / o->rounds);
 }
 
 static void print_results(struct test *t)
@@ -240,12 +214,13 @@ static void print_results(struct test *t)
     struct ack_sched_bpf *skel = t->skel;
 
     printf("Completion time in microseconds: %d messages of %ld bytes at once, median of %d rounds\n"
-           "%-28s %5s %5s %7s %7s %7s %6s %5s %5s %8s\n", t->options.count, t->bytes / t->options.count,
-           t->options.rounds, "", "alpha", "t", "first", "last", "average", "Gb/s", "GRO", "CPU", "timeouts");
+           "%96s\n"
+           "%-28s %5s %5s %7s %7s %7s %6s %5s %5s %8s %7s %5s %5s\n", t->options.count, t->bytes / t->options.count,
+           t->options.rounds, "senders:", "", "alpha", "t", "first", "last", "average", "Gb/s", "GRO", "CPU",
+           "timeouts", "GRO", "TSO", "CPU");
     for (int i = 0; i < n_modes; i++)
         print_mode(&modes[i], t);
-    printf("ACKs delayed, and longest delay in microseconds: %llu, %.0f\n",
-           (unsigned long long)skel->bss->delayed_acks, skel->bss->max_delay_ns / 1e3);
+    printf("Longest delay of an ACK: %.0f us\n", skel->bss->max_delay_ns / 1e3);
 }
 
 // Read a list such as 0.5,1,2. Returns how many values it has, 0 if it is not valid.
@@ -262,16 +237,15 @@ static int parse_list(const char *list, double *values)
     return n;
 }
 
-static bool usage(const char *program)
+static bool print_usage(const char *program)
 {
     fprintf(stderr,
             "Usage: %s [options] INTERFACE\n"
             "  -n COUNT      messages per round, from all nodes together (60)\n"
             "  -r ROUNDS     rounds for each mode (100)\n"
-            "  -a A,A,...    alpha, values to try: ACKs may book the link t = alpha x minimum RTT ahead (1)\n"
+            "  -a A,A,...    alpha, values to try: ACKs may reserve the link t = alpha x minimum RTT ahead (1)\n"
             "  -t US         minimum RTT in microseconds (measured during the first baseline)\n"
             "  -g GBPS       rate limit for the traffic that ACKs trigger (link speed)\n"
-            "  -m MTU        MTU of the senders (MTU of the interface)\n"
             "  -o            keep connections open (a new connection for each message)\n", program);
     return false;
 }
@@ -281,9 +255,8 @@ static bool parse_options(int argc, char **argv, struct options *o)
 {
     int opt;
 
-    *o = (struct options){.count = 60, .rounds = 100, .mtu = -1, .rate = -1,
-                          .alphas = {1}, .n_alphas = 1};
-    while ((opt = getopt(argc, argv, "n:r:a:t:m:g:o")) != -1) {
+    *o = (struct options){.count = 60, .rounds = 100, .rate = -1, .alphas = {1}, .n_alphas = 1};
+    while ((opt = getopt(argc, argv, "n:r:a:t:g:o")) != -1) {
         switch (opt) {
         case 'n': o->count = atoi(optarg); break;
         case 'r': o->rounds = atoi(optarg); break;
@@ -291,29 +264,26 @@ static bool parse_options(int argc, char **argv, struct options *o)
         case 't':
             o->set_rtt = atof(optarg);
             if (o->set_rtt <= 0)
-                return usage(argv[0]);
+                return print_usage(argv[0]);
             break;
         case 'g': o->rate = atoi(optarg); break;
-        case 'm': o->mtu = atoi(optarg); break;
         case 'o': o->open = true; break;
-        default: return usage(argv[0]);
+        default: return print_usage(argv[0]);
         }
     }
     if (optind != argc - 1 || !if_nametoindex(argv[optind]))
-        return usage(argv[0]);
+        return print_usage(argv[0]);
     o->interface = argv[optind];
 
     // What was not set comes from the interface
     if (o->rate < 0)
-        o->rate = interface_value(o->interface, "speed") / 1000;
-    if (o->mtu < 0)
-        o->mtu = interface_value(o->interface, "mtu");
+        o->rate = read_interface_value(o->interface, "speed") / 1000;
     if (o->rate <= 0) {
         fprintf(stderr, "Unknown link speed: set it with -g\n");
         return false;
     }
-    if (o->count < 1 || o->rounds < 1 || o->rounds > MAX_ROUNDS || o->mtu < 1000 || !o->n_alphas)
-        return usage(argv[0]);
+    if (o->count < 1 || o->rounds < 1 || o->rounds > MAX_ROUNDS || !o->n_alphas)
+        return print_usage(argv[0]);
     return true;
 }
 
@@ -342,7 +312,7 @@ static bool prepare_connections(struct test *t)
     struct rlimit files = {count + 100, count + 100};
 
     t->times = calloc(count, sizeof(*t->times));
-    if (t->times && !setrlimit(RLIMIT_NOFILE, &files))
+    if (t->times && WORKED(setrlimit(RLIMIT_NOFILE, &files)))
         return true;
     perror("Too many messages");
     return false;
@@ -350,8 +320,9 @@ static bool prepare_connections(struct test *t)
 
 static bool load_schedulers(struct test *t)
 {
+    int mss = read_interface_value(t->options.interface, "mtu") - 52; // headers and timestamp
     struct sched_config config = {
-        .port = PORT, .rate_gbps = t->options.rate, .mtu = t->options.mtu,
+        .port = PORT, .rate_gbps = t->options.rate, .ranking_unit_bytes = mss * 4 < 65536 ? mss * 4 : 65536,
     };
 
     t->skel = sched_load(&config);
